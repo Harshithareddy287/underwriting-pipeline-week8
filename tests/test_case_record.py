@@ -142,6 +142,19 @@ def test_decision_rejects_unknown_value():
         Decision(decision="MAYBE", rationale="Not a valid decision.")
 
 
+@pytest.mark.parametrize("coverage_requested", ["full", "liability", None])
+def test_applicant_accepts_normalized_coverage(coverage_requested):
+    applicant = Applicant(coverage_requested=coverage_requested)
+
+    assert applicant.coverage_requested == coverage_requested
+
+
+@pytest.mark.parametrize("coverage_requested", ["full coverage", "Full", "premium"])
+def test_applicant_rejects_unnormalized_coverage(coverage_requested):
+    with pytest.raises(ValidationError):
+        Applicant(coverage_requested=coverage_requested)
+
+
 # --- CaseRecord ------------------------------------------------------------------------------
 
 
