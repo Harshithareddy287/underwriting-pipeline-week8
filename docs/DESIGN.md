@@ -82,6 +82,8 @@ after recommendation runs.
   on temporary errors (timeout, 529 overloaded, `LLMResponseError`), never on authentication
   errors; if both fail, the fallback's error is raised, chained from the primary's. The
   orchestrator builds it; retry and escalation stay in §7 (branch 10).
+  `build_default_llm()` fails fast: it raises `LLMConfigError` when `UNDERWRITING_MODEL_FALLBACK`
+  is missing, before any case runs.
 - **Adapter pattern:** `LLMClient` wraps the Foundry SDK; agents depend only on the `LLM` protocol,
   so `FakeLLMClient` replaces it in tests. Data sources and the credit bureau follow the same pattern.
 - **Testing:** unit tests and CI use `FakeLLMClient` (no real API). Each agent also has a live
