@@ -30,10 +30,11 @@ pythonpath = ["src"]
 markers = [
     "live: calls the real API (local only, never in CI)",
 ]
-addopts = "-m 'not live' --tb=short"
+addopts = "-m 'not live' --strict-markers --tb=short"
 
 [tool.ruff]
 line-length = 100
+extend-exclude = [".claude"]
 target-version = "py314"
 
 [tool.ruff.lint]

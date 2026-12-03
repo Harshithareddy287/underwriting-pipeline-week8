@@ -2,13 +2,24 @@
 
 import importlib
 
+import pytest
 
-def test_package_imports_and_has_version():
-    import underwriting_pipeline
+import underwriting_pipeline
 
-    assert underwriting_pipeline.__version__ == "0.1.0"
+CORE_DEPENDENCIES = ["pydantic", "structlog"]
 
 
-def test_core_dependencies_import():
-    for module_name in ("pydantic", "structlog"):
-        assert importlib.import_module(module_name) is not None
+# ---------- package ----------
+
+
+def test_package_installed_reports_version_0_1_0():
+    version = underwriting_pipeline.__version__
+
+    assert version == "0.1.0"
+
+
+@pytest.mark.parametrize("module_name", CORE_DEPENDENCIES, ids=CORE_DEPENDENCIES)
+def test_core_dependency_installed_imports_module(module_name):
+    module = importlib.import_module(module_name)
+
+    assert module.__name__ == module_name

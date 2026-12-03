@@ -1,4 +1,4 @@
-"""Tests for the LLM adapter: FakeLLMClient, JSON parsing and model-per-agent configuration."""
+"""Unit tests for the LLM adapter: FakeLLMClient, JSON parsing and model-per-agent configuration."""
 
 import os
 import subprocess
@@ -9,7 +9,7 @@ import pytest
 from pydantic import BaseModel
 
 from underwriting_pipeline.llm_client import (
-    FakeLLMClient,
+    LLMCall,
     LLMConfigError,
     LLMResponseError,
     Usage,
@@ -24,13 +24,49 @@ MODEL_ENV_VARS = {
     "recommendation_agent": "UNDERWRITING_MODEL_RECOMMENDATION",
 }
 
+CONFIGURED_USAGE = Usage(tokens_in=100, tokens_out=20)
+EXPECTED_USAGE_COUNTS = [("tokens_in", 100), ("tokens_out", 20), ("tokens_used", 120)]
+
+SYSTEM_PROMPT = "You normalize applications."
+USER_PROMPT = "Normalize this."
+
+INVALID_JSON_TEXTS = {
+    "not_json": "not json at all",
+    "unclosed_brace": '{"message": "missing closing brace"',
+    "wrong_schema": '{"message": "wrong schema"}',
+}
+
+SOURCE_DIRECTORY = Path(__file__).resolve().parents[1] / "src"
+
 
 class Greeting(BaseModel):
     message: str
     count: int
 
 
-# --- Usage and FakeLLMClient -----------------------------------------------------------------
+CANNED_GREETING = Greeting(message="hello", count=2)
+
+
+def _complete(llm):
+    return llm.complete(
+        agent_name="intake_agent",
+        system_prompt=SYSTEM_PROMPT,
+        user_prompt=USER_PROMPT,
+        response_model=Greeting,
+    )
+
+
+def _environment_without_foundry_vars() -> dict[str, str]:
+    environment = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith(("ANTHROPIC_", "UNDERWRITING_"))
+    }
+    environment["PYTHONPATH"] = str(SOURCE_DIRECTORY)
+    return environment
+
+
+# ---------- Usage ----------
 
 
 def test_usage_tokens_used_is_sum_of_in_and_out():
@@ -39,110 +75,116 @@ def test_usage_tokens_used_is_sum_of_in_and_out():
     assert usage.tokens_used == 150
 
 
-def test_fake_llm_client_returns_canned_model_and_records_calls():
-    canned = Greeting(message="hello", count=2)
-    llm = FakeLLMClient(
-        responses={"intake_agent": canned},
-        usage=Usage(tokens_in=100, tokens_out=20),
-    )
-
-    response = llm.complete(
-        agent_name="intake_agent",
-        system_prompt="You normalize applications.",
-        user_prompt="Normalize this.",
-        response_model=Greeting,
-    )
-
-    assert response.parsed == canned
-    assert response.usage.tokens_in == 100
-    assert response.usage.tokens_out == 20
-    assert response.usage.tokens_used == 120
-    assert isinstance(response.model, str) and response.model
-
-    assert len(llm.calls) == 1
-    call = llm.calls[0]
-    assert call.agent_name == "intake_agent"
-    assert call.system_prompt == "You normalize applications."
-    assert call.user_prompt == "Normalize this."
+# ---------- FakeLLMClient ----------
 
 
-def test_fake_llm_client_parses_canned_json_text():
-    llm = FakeLLMClient(responses={"intake_agent": '{"message": "hi", "count": 1}'})
+def test_fake_llm_client_canned_model_returns_it_as_parsed(fake_llm):
+    llm = fake_llm({"intake_agent": CANNED_GREETING})
 
-    response = llm.complete(
-        agent_name="intake_agent",
-        system_prompt="system",
-        user_prompt="user",
-        response_model=Greeting,
-    )
+    response = _complete(llm)
+
+    assert response.parsed == CANNED_GREETING
+
+
+@pytest.mark.parametrize(
+    ("attribute", "expected"),
+    EXPECTED_USAGE_COUNTS,
+    ids=[attribute for attribute, _ in EXPECTED_USAGE_COUNTS],
+)
+def test_fake_llm_client_configured_usage_returns_token_count(fake_llm, attribute, expected):
+    llm = fake_llm({"intake_agent": CANNED_GREETING}, usage=CONFIGURED_USAGE)
+
+    response = _complete(llm)
+
+    assert getattr(response.usage, attribute) == expected
+
+
+def test_fake_llm_client_default_model_returns_fake_model_name(fake_llm):
+    llm = fake_llm({"intake_agent": CANNED_GREETING})
+
+    response = _complete(llm)
+
+    assert response.model == "fake-model"
+
+
+def test_fake_llm_client_one_completion_records_one_call(fake_llm):
+    llm = fake_llm({"intake_agent": CANNED_GREETING})
+
+    _complete(llm)
+
+    assert llm.calls == [
+        LLMCall(
+            agent_name="intake_agent",
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=USER_PROMPT,
+            response_model=Greeting,
+        )
+    ]
+
+
+def test_fake_llm_client_canned_json_text_returns_parsed_model(fake_llm):
+    llm = fake_llm({"intake_agent": '{"message": "hi", "count": 1}'})
+
+    response = _complete(llm)
 
     assert response.parsed == Greeting(message="hi", count=1)
 
 
-# --- JSON parsing ----------------------------------------------------------------------------
+def test_fake_llm_client_invalid_canned_json_raises_response_error(fake_llm):
+    llm = fake_llm({"intake_agent": "not json"})
+
+    with pytest.raises(LLMResponseError):
+        _complete(llm)
 
 
-def test_parse_json_response_accepts_json_inside_fences():
+# ---------- parse_json_response ----------
+
+
+def test_parse_json_response_json_inside_fences_returns_parsed_model():
     text = 'Here you go:\n```json\n{"message": "fenced", "count": 3}\n```\n'
 
-    assert parse_json_response(text, Greeting) == Greeting(message="fenced", count=3)
+    parsed = parse_json_response(text, Greeting)
+
+    assert parsed == Greeting(message="fenced", count=3)
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "not json at all",
-        '{"message": "missing closing brace"',
-        '{"message": "wrong schema"}',
-    ],
-)
-def test_parse_json_response_rejects_invalid_json(text):
+@pytest.mark.parametrize("text", INVALID_JSON_TEXTS.values(), ids=INVALID_JSON_TEXTS.keys())
+def test_parse_json_response_invalid_json_raises_response_error(text):
     with pytest.raises(LLMResponseError):
         parse_json_response(text, Greeting)
 
 
-def test_fake_llm_client_raises_on_invalid_canned_json():
-    llm = FakeLLMClient(responses={"intake_agent": "not json"})
-
-    with pytest.raises(LLMResponseError):
-        llm.complete(
-            agent_name="intake_agent",
-            system_prompt="system",
-            user_prompt="user",
-            response_model=Greeting,
-        )
+# ---------- model_for_agent ----------
 
 
-# --- Model per agent -------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(("agent_name", "env_var"), MODEL_ENV_VARS.items())
-def test_model_for_agent_reads_env_var(monkeypatch, agent_name, env_var):
+@pytest.mark.parametrize(
+    ("agent_name", "env_var"), MODEL_ENV_VARS.items(), ids=list(MODEL_ENV_VARS)
+)
+def test_model_for_agent_env_var_set_returns_deployment_name(monkeypatch, agent_name, env_var):
     monkeypatch.setenv(env_var, f"deployment-for-{agent_name}")
 
-    assert model_for_agent(agent_name) == f"deployment-for-{agent_name}"
+    model = model_for_agent(agent_name)
+
+    assert model == f"deployment-for-{agent_name}"
 
 
-def test_model_for_agent_missing_env_var_raises(monkeypatch):
+def test_model_for_agent_env_var_missing_raises_config_error(monkeypatch):
     monkeypatch.delenv("UNDERWRITING_MODEL_INTAKE", raising=False)
 
     with pytest.raises(LLMConfigError):
         model_for_agent("intake_agent")
 
 
-def test_model_for_agent_unknown_agent_raises():
+def test_model_for_agent_unknown_agent_raises_config_error():
     with pytest.raises(LLMConfigError):
         model_for_agent("pricing_agent")
 
 
-def test_importing_llm_client_needs_no_env_vars():
-    source_directory = Path(__file__).resolve().parents[1] / "src"
-    environment = {
-        name: value
-        for name, value in os.environ.items()
-        if not name.startswith(("ANTHROPIC_", "UNDERWRITING_"))
-    }
-    environment["PYTHONPATH"] = str(source_directory)
+# ---------- module import ----------
+
+
+def test_llm_client_import_without_env_vars_succeeds():
+    environment = _environment_without_foundry_vars()
 
     result = subprocess.run(
         [sys.executable, "-c", "import underwriting_pipeline.llm_client"],
