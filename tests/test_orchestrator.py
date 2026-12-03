@@ -1,4 +1,4 @@
-"""Unit tests for the orchestrator, intake -> enrichment only (FakeLLMClient, no real API)."""
+"""Unit tests for the orchestrator, intake -> enrichment -> risk scoring (fakes, no real API)."""
 
 import copy
 import json
@@ -6,6 +6,7 @@ import json
 import pytest
 
 from underwriting_pipeline.agents.enrichment_agent import RiskFlags
+from underwriting_pipeline.agents.risk_scoring_agent import RiskScoreResult
 from underwriting_pipeline.case_record import (
     Applicant,
     CaseRecord,
@@ -14,8 +15,10 @@ from underwriting_pipeline.case_record import (
     ClaimsHistory,
     DrivingRecord,
     Enrichment,
+    RiskAssessment,
     VehicleRating,
 )
+from underwriting_pipeline.credit_bureau import CreditBureauTimeoutError, CreditReport
 from underwriting_pipeline.llm_client import LLMClient, LLMConfigError, LLMResponseError, Usage
 from underwriting_pipeline.model_fallback import FALLBACK_MODEL_ENV_VAR, FallbackLLM
 from underwriting_pipeline.orchestrator import build_default_llm, run_case
@@ -46,6 +49,17 @@ EXPECTED_ENRICHMENT = Enrichment(
     vehicle_rating=VEHICLE_RATING,
     risk_flags=[],
 )
+
+LICENSE_NUMBER = "TX-D1000001"
+# Not the data file's tier for this license ("excellent"), so it proves the fake bureau was used.
+BUREAU_TIER = "good"
+RISK_SCORE_RESULT = RiskScoreResult(
+    risk_score=0.2, risk_factors=["clean driving record"], confidence=0.9
+)
+EXPECTED_RISK = RiskAssessment(
+    credit_tier=BUREAU_TIER, risk_score=0.2, risk_factors=["clean driving record"], confidence=0.9
+)
+MISSING_FIELDS_REASON = "missing fields: date_of_birth, vehicle_year"
 
 
 def _normalized_applicant(**overrides) -> Applicant:
@@ -94,13 +108,40 @@ class _ExplodingDataSources:
         raise AssertionError("enrichment must not run for a case with missing fields")
 
 
+class _FakeCreditBureau:
+    """Credit bureau fake and spy: returns BUREAU_TIER and records each license number."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def get_credit_report(self, license_number):
+        self.calls.append(license_number)
+        return CreditReport(credit_tier=BUREAU_TIER)
+
+
+class _ExplodingCreditBureau:
+    """Credit bureau that fails the test if it is called."""
+
+    def get_credit_report(self, license_number):
+        raise AssertionError("the credit bureau must not be called for a case with missing fields")
+
+
+class _TimingOutCreditBureau:
+    """Credit bureau that always times out."""
+
+    def get_credit_report(self, license_number):
+        raise CreditBureauTimeoutError(f"Credit bureau timed out for '{license_number}'")
+
+
+HAPPY_RESPONSES = {
+    "intake_agent": _normalized_applicant(),
+    "enrichment_agent": RiskFlags(risk_flags=[]),
+    "risk_scoring_agent": RISK_SCORE_RESULT,
+}
+
+
 def _happy_llm(fake_llm):
-    return fake_llm(
-        {
-            "intake_agent": _normalized_applicant(),
-            "enrichment_agent": RiskFlags(risk_flags=[]),
-        }
-    )
+    return fake_llm(HAPPY_RESPONSES)
 
 
 def _missing_fields_llm(fake_llm):
@@ -113,6 +154,7 @@ def _run_happy_case(fake_llm, tmp_path) -> CaseRecord:
         llm=_happy_llm(fake_llm),
         sources=_FakeDataSources(),
         store=CaseStore(tmp_path),
+        credit_bureau=_FakeCreditBureau(),
     )
 
 
@@ -122,6 +164,7 @@ def _run_missing_fields_case(fake_llm, tmp_path) -> CaseRecord:
         llm=_missing_fields_llm(fake_llm),
         sources=_ExplodingDataSources(),
         store=CaseStore(tmp_path),
+        credit_bureau=_ExplodingCreditBureau(),
     )
 
 
@@ -168,6 +211,7 @@ def _run_traced_case(tmp_path, llm, sources) -> CaseRecord:
         store=CaseStore(tmp_path),
         trace_writer=_trace_writer(tmp_path / "traces"),
         clock=_FakeClock(),
+        credit_bureau=_FakeCreditBureau(),
     )
 
 
@@ -177,10 +221,7 @@ def _trace_lines(tmp_path) -> list[dict]:
 
 
 def _happy_trace_lines(fake_llm, tmp_path) -> list[dict]:
-    llm = fake_llm(
-        {"intake_agent": _normalized_applicant(), "enrichment_agent": RiskFlags(risk_flags=[])},
-        usage=TRACED_USAGE,
-    )
+    llm = fake_llm(HAPPY_RESPONSES, usage=TRACED_USAGE)
     _run_traced_case(tmp_path, llm, _FakeDataSources())
     return _trace_lines(tmp_path)
 
@@ -203,7 +244,28 @@ def _run_failing_traced_case(fake_llm, tmp_path) -> str:
     raise AssertionError("run_case did not raise LLMResponseError")
 
 
-# ---------- run_case: happy path (intake -> enrichment) ----------
+def _run_with_credit_bureau(tmp_path, llm, credit_bureau, sources=None) -> CaseRecord:
+    return run_case(
+        RAW_APPLICATION,
+        llm=llm,
+        sources=sources if sources is not None else _FakeDataSources(),
+        store=CaseStore(tmp_path),
+        trace_writer=_trace_writer(tmp_path / "traces"),
+        clock=_FakeClock(),
+        credit_bureau=credit_bureau,
+    )
+
+
+def _run_credit_timeout_case(llm, tmp_path) -> str:
+    """Run a case whose credit bureau times out; return the raised error's message."""
+    try:
+        _run_with_credit_bureau(tmp_path, llm, _TimingOutCreditBureau())
+    except CreditBureauTimeoutError as error:
+        return str(error)
+    raise AssertionError("run_case did not raise CreditBureauTimeoutError")
+
+
+# ---------- run_case: happy path (intake -> enrichment -> risk scoring) ----------
 
 
 def test_run_case_application_id_becomes_case_id(fake_llm, tmp_path):
@@ -238,6 +300,7 @@ def test_run_case_raw_application_not_mutated(fake_llm, tmp_path):
         llm=_happy_llm(fake_llm),
         sources=_FakeDataSources(),
         store=CaseStore(tmp_path),
+        credit_bureau=_FakeCreditBureau(),
     )
 
     assert raw_application == RAW_APPLICATION
@@ -260,21 +323,38 @@ def test_run_case_sections_written_via_write_section_by_owner(fake_llm, tmp_path
 
     _run_happy_case(fake_llm, tmp_path)
 
-    assert writes == [("intake_agent", "applicant"), ("enrichment_agent", "enrichment")]
+    assert writes == [
+        ("intake_agent", "applicant"),
+        ("enrichment_agent", "enrichment"),
+        ("risk_scoring_agent", "risk"),
+    ]
 
 
-def test_run_case_agents_run_in_order_intake_then_enrichment(fake_llm, tmp_path):
+def test_run_case_agents_run_in_order_intake_enrichment_risk_scoring(fake_llm, tmp_path):
     llm = _happy_llm(fake_llm)
 
-    run_case(RAW_APPLICATION, llm=llm, sources=_FakeDataSources(), store=CaseStore(tmp_path))
+    run_case(
+        RAW_APPLICATION,
+        llm=llm,
+        sources=_FakeDataSources(),
+        store=CaseStore(tmp_path),
+        credit_bureau=_FakeCreditBureau(),
+    )
 
-    assert [call.agent_name for call in llm.calls] == ["intake_agent", "enrichment_agent"]
+    agent_names = [call.agent_name for call in llm.calls]
+    assert agent_names == ["intake_agent", "enrichment_agent", "risk_scoring_agent"]
 
 
 def test_run_case_enrichment_receives_applicant_from_intake(fake_llm, tmp_path):
     sources = _FakeDataSources()
 
-    run_case(RAW_APPLICATION, llm=_happy_llm(fake_llm), sources=sources, store=CaseStore(tmp_path))
+    run_case(
+        RAW_APPLICATION,
+        llm=_happy_llm(fake_llm),
+        sources=sources,
+        store=CaseStore(tmp_path),
+        credit_bureau=_FakeCreditBureau(),
+    )
 
     assert sources.vehicle_lookups == [(2019, "Honda", "Civic")]
 
@@ -297,7 +377,13 @@ def test_run_case_missing_fields_escalation_reason_lists_fields(fake_llm, tmp_pa
 def test_run_case_missing_fields_skips_enrichment(fake_llm, tmp_path):
     llm = _missing_fields_llm(fake_llm)
 
-    run_case(RAW_APPLICATION, llm=llm, sources=_ExplodingDataSources(), store=CaseStore(tmp_path))
+    run_case(
+        RAW_APPLICATION,
+        llm=llm,
+        sources=_ExplodingDataSources(),
+        store=CaseStore(tmp_path),
+        credit_bureau=_ExplodingCreditBureau(),
+    )
 
     assert [call.agent_name for call in llm.calls] == ["intake_agent"]
 
@@ -339,47 +425,56 @@ def test_run_case_enrichment_llm_error_propagates(fake_llm, tmp_path):
     )
 
     with pytest.raises(LLMResponseError):
-        run_case(RAW_APPLICATION, llm=llm, sources=_FakeDataSources(), store=CaseStore(tmp_path))
+        run_case(
+            RAW_APPLICATION,
+            llm=llm,
+            sources=_FakeDataSources(),
+            store=CaseStore(tmp_path),
+            credit_bureau=_FakeCreditBureau(),
+        )
 
 
 # ---------- run_case: tracing (one line per step) ----------
 
 
-def test_run_case_traced_success_writes_intake_then_enrichment_lines(fake_llm, tmp_path):
+def test_run_case_traced_success_writes_lines_in_step_order(fake_llm, tmp_path):
     lines = _happy_trace_lines(fake_llm, tmp_path)
 
-    assert [line["step"] for line in lines] == ["intake", "enrichment"]
+    steps = [line["step"] for line in lines]
+    assert steps == ["intake", "enrichment", "credit_check", "risk_scoring"]
 
 
 def test_run_case_traced_success_lines_have_status_ok(fake_llm, tmp_path):
     lines = _happy_trace_lines(fake_llm, tmp_path)
 
-    assert [line["status"] for line in lines] == ["ok", "ok"]
+    assert [line["status"] for line in lines] == ["ok", "ok", "ok", "ok"]
 
 
 def test_run_case_traced_success_lines_name_the_agent(fake_llm, tmp_path):
     lines = _happy_trace_lines(fake_llm, tmp_path)
 
-    assert [line["agent"] for line in lines] == ["intake_agent", "enrichment_agent"]
+    agents = [line["agent"] for line in lines]
+    assert agents == ["intake_agent", "enrichment_agent", "credit_bureau", "risk_scoring_agent"]
 
 
 def test_run_case_traced_success_lines_record_the_model(fake_llm, tmp_path):
     lines = _happy_trace_lines(fake_llm, tmp_path)
 
-    assert [line["model"] for line in lines] == ["fake-model", "fake-model"]
+    assert [line["model"] for line in lines] == ["fake-model", "fake-model", None, "fake-model"]
 
 
 def test_run_case_traced_success_lines_record_the_tokens(fake_llm, tmp_path):
     lines = _happy_trace_lines(fake_llm, tmp_path)
 
     tokens = [(line["tokens_in"], line["tokens_out"], line["tokens_used"]) for line in lines]
-    assert tokens == [(100, 20, 120), (100, 20, 120)]
+    assert tokens == [(100, 20, 120), (100, 20, 120), (0, 0, 0), (100, 20, 120)]
 
 
 def test_run_case_traced_success_duration_comes_from_clock(fake_llm, tmp_path):
     lines = _happy_trace_lines(fake_llm, tmp_path)
 
-    assert [line["duration_ms"] for line in lines] == pytest.approx([250.0, 250.0])
+    durations = [line["duration_ms"] for line in lines]
+    assert durations == pytest.approx([250.0, 250.0, 250.0, 500.0])
 
 
 def test_run_case_traced_intake_line_output_is_applicant_section(fake_llm, tmp_path):
@@ -409,11 +504,16 @@ def test_run_case_traced_every_line_has_record_trace_id(fake_llm, tmp_path):
     assert {line["trace_id"] for line in _trace_lines(tmp_path)} == {record.trace_id}
 
 
-def test_run_case_traced_missing_fields_intake_ok_enrichment_skipped(fake_llm, tmp_path):
+def test_run_case_traced_missing_fields_intake_ok_later_steps_skipped(fake_llm, tmp_path):
     lines = _missing_fields_trace_lines(fake_llm, tmp_path)
 
     statuses = [(line["step"], line["status"]) for line in lines]
-    assert statuses == [("intake", "ok"), ("enrichment", "skipped")]
+    assert statuses == [
+        ("intake", "ok"),
+        ("enrichment", "skipped"),
+        ("credit_check", "skipped"),
+        ("risk_scoring", "skipped"),
+    ]
 
 
 def test_run_case_traced_missing_fields_skipped_line_gives_reason(fake_llm, tmp_path):
@@ -440,6 +540,130 @@ def test_run_case_traced_agent_error_propagates(fake_llm, tmp_path):
 
     with pytest.raises(LLMResponseError):
         _run_traced_case(tmp_path, llm, _FakeDataSources())
+
+
+# ---------- run_case: risk scoring and credit check ----------
+
+
+def test_run_case_risk_result_written_to_risk_section(fake_llm, tmp_path):
+    record = _run_with_credit_bureau(tmp_path, _happy_llm(fake_llm), _FakeCreditBureau())
+
+    assert record.risk == EXPECTED_RISK
+
+
+def test_run_case_risk_credit_tier_comes_from_credit_bureau(fake_llm, tmp_path):
+    record = _run_with_credit_bureau(tmp_path, _happy_llm(fake_llm), _FakeCreditBureau())
+
+    assert record.risk.credit_tier == BUREAU_TIER
+
+
+def test_run_case_credit_bureau_called_with_applicant_license_number(fake_llm, tmp_path):
+    credit_bureau = _FakeCreditBureau()
+
+    _run_with_credit_bureau(tmp_path, _happy_llm(fake_llm), credit_bureau)
+
+    assert credit_bureau.calls == [LICENSE_NUMBER]
+
+
+def test_run_case_traced_credit_check_line_fields(fake_llm, tmp_path):
+    _run_with_credit_bureau(tmp_path, _happy_llm(fake_llm), _FakeCreditBureau())
+
+    line = _trace_lines(tmp_path)[2]
+    checked_fields = ["agent", "model", "input_source", "input", "output", "status", "tokens_used"]
+    assert {name: line[name] for name in checked_fields} == {
+        "agent": "credit_bureau",
+        "model": None,
+        "input_source": "credit_bureau_api",
+        "input": LICENSE_NUMBER,
+        "output": BUREAU_TIER,
+        "status": "ok",
+        "tokens_used": 0,
+    }
+
+
+def test_run_case_traced_credit_check_line_duration_comes_from_clock(fake_llm, tmp_path):
+    _run_with_credit_bureau(tmp_path, _happy_llm(fake_llm), _FakeCreditBureau())
+
+    assert _trace_lines(tmp_path)[2]["duration_ms"] == pytest.approx(250.0)
+
+
+def test_run_case_traced_risk_scoring_line_input_is_case_record_sections(fake_llm, tmp_path):
+    _run_with_credit_bureau(tmp_path, _happy_llm(fake_llm), _FakeCreditBureau())
+
+    line = _trace_lines(tmp_path)[3]
+    expected_input = {
+        "applicant": _normalized_applicant().model_dump(mode="json"),
+        "enrichment": EXPECTED_ENRICHMENT.model_dump(mode="json"),
+    }
+    assert (line["input_source"], line["input"]) == ("case_record", expected_input)
+
+
+def test_run_case_traced_risk_scoring_duration_excludes_credit_check(fake_llm, tmp_path):
+    _run_with_credit_bureau(tmp_path, _happy_llm(fake_llm), _FakeCreditBureau())
+
+    # Clock reads: risk start 0.25, bureau 0.5 -> 0.75, risk end 1.0: 750 ms minus 250 ms.
+    assert _trace_lines(tmp_path)[3]["duration_ms"] == pytest.approx(500.0)
+
+
+# ---------- run_case: risk scoring skipped for missing fields ----------
+
+
+def test_run_case_missing_fields_does_not_call_credit_bureau(fake_llm, tmp_path):
+    _run_with_credit_bureau(
+        tmp_path,
+        _missing_fields_llm(fake_llm),
+        _ExplodingCreditBureau(),
+        sources=_ExplodingDataSources(),
+    )
+
+
+def test_run_case_missing_fields_risk_section_none(fake_llm, tmp_path):
+    record = _run_missing_fields_case(fake_llm, tmp_path)
+
+    assert record.risk is None
+
+
+def test_run_case_traced_missing_fields_every_skipped_line_gives_reason(fake_llm, tmp_path):
+    lines = _missing_fields_trace_lines(fake_llm, tmp_path)
+
+    skipped_errors = [line["error"] for line in lines[1:]]
+    assert skipped_errors == [MISSING_FIELDS_REASON] * 3
+
+
+# ---------- run_case: credit bureau timeout (retry / escalate come in branch 10) ----------
+
+
+def test_run_case_credit_bureau_timeout_propagates(fake_llm, tmp_path):
+    llm = _happy_llm(fake_llm)
+
+    with pytest.raises(CreditBureauTimeoutError):
+        _run_with_credit_bureau(tmp_path, llm, _TimingOutCreditBureau())
+
+
+def test_run_case_credit_bureau_timeout_does_not_call_risk_llm(fake_llm, tmp_path):
+    llm = _happy_llm(fake_llm)
+
+    _run_credit_timeout_case(llm, tmp_path)
+
+    assert [call.agent_name for call in llm.calls] == ["intake_agent", "enrichment_agent"]
+
+
+def test_run_case_traced_credit_bureau_timeout_writes_error_lines(fake_llm, tmp_path):
+    _run_credit_timeout_case(_happy_llm(fake_llm), tmp_path)
+
+    statuses = [(line["step"], line["status"]) for line in _trace_lines(tmp_path)]
+    assert statuses == [
+        ("intake", "ok"),
+        ("enrichment", "ok"),
+        ("credit_check", "error"),
+        ("risk_scoring", "error"),
+    ]
+
+
+def test_run_case_traced_credit_bureau_timeout_line_has_error_message(fake_llm, tmp_path):
+    message = _run_credit_timeout_case(_happy_llm(fake_llm), tmp_path)
+
+    assert _trace_lines(tmp_path)[2]["error"] == message
 
 
 # ---------- build_default_llm ----------
