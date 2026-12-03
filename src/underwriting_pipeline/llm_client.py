@@ -136,10 +136,12 @@ class LLMClient:
     """Calls Claude on Microsoft Foundry. The SDK client is created on first use.
 
     ``max_retries=0``: retries are done by our own failure handling so each attempt is traced.
-    SDK timeout and connection errors propagate unchanged.
+    SDK timeout and connection errors propagate unchanged. ``model`` (a deployment name), when
+    given, is used for every agent instead of the per-agent UNDERWRITING_MODEL_* env var.
     """
 
-    def __init__(self, max_tokens: int = DEFAULT_MAX_TOKENS) -> None:
+    def __init__(self, model: str | None = None, max_tokens: int = DEFAULT_MAX_TOKENS) -> None:
+        self.model = model
         self.max_tokens = max_tokens
         self._foundry_client: AnthropicFoundry | None = None
 
@@ -173,7 +175,7 @@ class LLMClient:
         user_prompt: str,
         response_model: type[ParsedModel],
     ) -> LLMResponse[ParsedModel]:
-        model = model_for_agent(agent_name)
+        model = self.model if self.model is not None else model_for_agent(agent_name)
         message = self._client().messages.create(
             model=model,
             max_tokens=self.max_tokens,
