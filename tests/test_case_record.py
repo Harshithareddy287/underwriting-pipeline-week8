@@ -10,10 +10,13 @@ from underwriting_pipeline.case_record import (
     CaseRecord,
     CaseStatus,
     CaseStore,
+    ClaimsHistory,
     Decision,
+    DrivingRecord,
     Enrichment,
     RiskAssessment,
     SectionOwnershipError,
+    VehicleRating,
 )
 
 
@@ -34,9 +37,9 @@ def make_applicant() -> Applicant:
 
 def make_enrichment() -> Enrichment:
     return Enrichment(
-        driving_record=[],
-        claims_history=[],
-        vehicle_rating="standard",
+        driving_record=DrivingRecord(violations=0, at_fault_accidents=0, dui_count=0),
+        claims_history=ClaimsHistory(claims_count=0, total_paid=0),
+        vehicle_rating=VehicleRating(safety_rating=5, theft_risk="low"),
         risk_flags=[],
     )
 
@@ -65,7 +68,9 @@ def test_section_models_accept_valid_data():
 
     assert applicant.license_number == "D1234567"
     assert applicant.missing_fields == []
-    assert enrichment.vehicle_rating == "standard"
+    assert enrichment.driving_record.dui_count == 0
+    assert enrichment.claims_history.claims_count == 0
+    assert enrichment.vehicle_rating == VehicleRating(safety_rating=5, theft_risk="low")
     assert risk.credit_tier == "good"
     assert risk.risk_score == 0.2
     assert risk.confidence == 0.9
@@ -75,6 +80,44 @@ def test_section_models_accept_valid_data():
 def test_enrichment_has_no_credit_tier():
     # The credit check happens inside risk scoring, not enrichment.
     assert "credit_tier" not in Enrichment.model_fields
+
+
+def test_enrichment_vehicle_rating_may_be_none():
+    # Unknown vehicle (e.g. APP-006): no rating to look up.
+    enrichment = Enrichment(
+        driving_record=DrivingRecord(violations=0, at_fault_accidents=0, dui_count=0),
+        claims_history=ClaimsHistory(claims_count=0, total_paid=0),
+        vehicle_rating=None,
+        risk_flags=[],
+    )
+
+    assert enrichment.vehicle_rating is None
+
+
+@pytest.mark.parametrize(
+    ("model", "fields"),
+    [
+        (DrivingRecord, {"violations": -1, "at_fault_accidents": 0, "dui_count": 0}),
+        (DrivingRecord, {"violations": 0, "at_fault_accidents": -1, "dui_count": 0}),
+        (DrivingRecord, {"violations": 0, "at_fault_accidents": 0, "dui_count": -1}),
+        (ClaimsHistory, {"claims_count": -1, "total_paid": 0}),
+        (ClaimsHistory, {"claims_count": 0, "total_paid": -100.0}),
+    ],
+)
+def test_negative_counts_are_rejected(model, fields):
+    with pytest.raises(ValidationError):
+        model(**fields)
+
+
+@pytest.mark.parametrize("safety_rating", [0, 6])
+def test_safety_rating_outside_one_to_five_is_rejected(safety_rating):
+    with pytest.raises(ValidationError):
+        VehicleRating(safety_rating=safety_rating, theft_risk="low")
+
+
+def test_theft_risk_outside_low_medium_high_is_rejected():
+    with pytest.raises(ValidationError):
+        VehicleRating(safety_rating=5, theft_risk="extreme")
 
 
 @pytest.mark.parametrize("credit_tier", ["excellent", "good", "fair", "poor"])
@@ -97,6 +140,19 @@ def test_risk_assessment_rejects_values_outside_zero_to_one(field_name, value):
 def test_decision_rejects_unknown_value():
     with pytest.raises(ValidationError):
         Decision(decision="MAYBE", rationale="Not a valid decision.")
+
+
+@pytest.mark.parametrize("coverage_requested", ["full", "liability", None])
+def test_applicant_accepts_normalized_coverage(coverage_requested):
+    applicant = Applicant(coverage_requested=coverage_requested)
+
+    assert applicant.coverage_requested == coverage_requested
+
+
+@pytest.mark.parametrize("coverage_requested", ["full coverage", "Full", "premium"])
+def test_applicant_rejects_unnormalized_coverage(coverage_requested):
+    with pytest.raises(ValidationError):
+        Applicant(coverage_requested=coverage_requested)
 
 
 # --- CaseRecord ------------------------------------------------------------------------------

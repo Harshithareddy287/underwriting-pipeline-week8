@@ -1,0 +1,31 @@
+{
+  "driving_records": {
+    "TX-D1000001": { "violations": 0, "at_fault_accidents": 0, "dui_count": 0 },
+    "TX-D1000002": { "violations": 1, "at_fault_accidents": 0, "dui_count": 0 },
+    "TX-D1000003": { "violations": 2, "at_fault_accidents": 2, "dui_count": 1 },
+    "TX-D1000004": { "violations": 0, "at_fault_accidents": 0, "dui_count": 0 },
+    "TX-D1000005": { "violations": 0, "at_fault_accidents": 0, "dui_count": 0 },
+    "CA-D1000006": { "violations": 0, "at_fault_accidents": 0, "dui_count": 0 },
+    "TX-D1000007": { "violations": 2, "at_fault_accidents": 1, "dui_count": 0 },
+    "FL-D1000008": { "violations": 0, "at_fault_accidents": 0, "dui_count": 0 }
+  },
+  "claims_history": {
+    "TX-D1000001": { "claims_count": 0, "total_paid": 0 },
+    "TX-D1000002": { "claims_count": 0, "total_paid": 0 },
+    "TX-D1000003": { "claims_count": 3, "total_paid": 18500 },
+    "TX-D1000004": { "claims_count": 0, "total_paid": 0 },
+    "TX-D1000005": { "claims_count": 0, "total_paid": 0 },
+    "CA-D1000006": { "claims_count": 0, "total_paid": 0 },
+    "TX-D1000007": { "claims_count": 1, "total_paid": 4200 },
+    "FL-D1000008": { "claims_count": 0, "total_paid": 0 }
+  },
+  "vehicle_ratings": {
+    "2019 honda civic":    { "safety_rating": 5, "theft_risk": "medium" },
+    "2018 toyota corolla": { "safety_rating": 5, "theft_risk": "low" },
+    "2016 ford f-150":     { "safety_rating": 4, "theft_risk": "medium" },
+    "2020 subaru outback": { "safety_rating": 5, "theft_risk": "low" },
+    "2021 honda accord":   { "safety_rating": 5, "theft_risk": "medium" },
+    "2023 dodge charger":  { "safety_rating": 3, "theft_risk": "high" },
+    "2020 toyota camry":   { "safety_rating": 5, "theft_risk": "low" }
+  }
+}

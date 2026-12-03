@@ -1,0 +1,10 @@
+{
+  "TX-D1000001": { "credit_tier": "excellent" },
+  "TX-D1000002": { "credit_tier": "fair" },
+  "TX-D1000003": { "credit_tier": "poor" },
+  "TX-D1000004": { "credit_tier": "good" },
+  "TX-D1000005": { "credit_tier": "excellent" },
+  "CA-D1000006": { "credit_tier": "good" },
+  "TX-D1000007": { "credit_tier": "poor" },
+  "FL-D1000008": { "credit_tier": "excellent" }
+}
