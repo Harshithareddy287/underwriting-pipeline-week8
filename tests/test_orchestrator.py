@@ -19,6 +19,7 @@ from underwriting_pipeline.case_record import (
 from underwriting_pipeline.llm_client import LLMClient, LLMConfigError, LLMResponseError, Usage
 from underwriting_pipeline.model_fallback import FALLBACK_MODEL_ENV_VAR, FallbackLLM
 from underwriting_pipeline.orchestrator import build_default_llm, run_case
+from underwriting_pipeline.tracing import TraceWriter
 
 FALLBACK_MODEL = "claude-sonnet-4-6"
 TRACED_USAGE = Usage(tokens_in=100, tokens_out=20)
@@ -156,9 +157,6 @@ class _FakeClock:
 
 
 def _trace_writer(directory):
-    # Imported here so the tests above keep running while tracing.py does not exist yet.
-    from underwriting_pipeline.tracing import TraceWriter
-
     return TraceWriter(directory)
 
 
