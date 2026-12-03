@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
+
 from underwriting_pipeline.llm_client import (
     FakeLLMClient,
     LLMConfigError,

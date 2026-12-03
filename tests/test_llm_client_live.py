@@ -4,6 +4,7 @@ import os
 
 import pytest
 from pydantic import BaseModel
+
 from underwriting_pipeline.llm_client import LLMClient
 
 pytestmark = pytest.mark.live
