@@ -337,6 +337,7 @@ def test_enrichment_agent_license_number_none_does_not_call_llm():
     applicant = _applicant_without_license()
 
     with suppress(ValueError):
+        # _ExplodingLLM fails the test if the LLM is called
         enrichment_agent(applicant, llm=_ExplodingLLM(), sources=_FakeDataSources())
 
 
@@ -373,4 +374,5 @@ def test_enrichment_agent_unknown_license_does_not_call_llm():
     sources = _FakeDataSources(known_licenses=())
 
     with suppress(SourceRecordNotFoundError):
+        # _ExplodingLLM fails the test if the LLM is called
         enrichment_agent(APPLICANT, llm=_ExplodingLLM(), sources=sources)
