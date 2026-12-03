@@ -53,7 +53,8 @@ in code) and Pydantic validation on every write.
 - **intake_agent:** normalizes messy input into structured fields.
 - **enrichment_agent:** interprets the driving, claims and vehicle records into `risk_flags`.
 - **risk_scoring_agent:** produces `risk_score`, `risk_factors` and `confidence`.
-- **recommendation_agent:** proposes the decision and writes the rationale.
+- **recommendation_agent:** proposes the decision and writes the rationale (skipped when a
+  REFER-without-LLM case applies, §5).
 
 ```
 intake_agent(raw_application, llm=None) -> Applicant
@@ -90,11 +91,11 @@ after recommendation runs.
 ## 5. Guardrails (enforced in code)
 - `risk_score` must be 0.0–1.0 (Pydantic).
 - Recommendation returns **REFER without calling the LLM** if: `missing_fields` is not empty,
-  risk is missing, or status is NEEDS_HUMAN_REVIEW.
+  enrichment or risk is missing, status is NEEDS_HUMAN_REVIEW, or `risk.confidence` < 0.5 (the
+  model is unsure). The rationale names the reason.
 - Otherwise the LLM proposes the decision and rationale; code checks it against the bands
   (< 0.35 APPROVE, 0.35–0.70 REFER, > 0.70 DENY). On conflict, the result is REFER, with the
   conflict noted.
-- If `risk.confidence` < 0.5, the result is REFER (the model is unsure).
 
 ## 6. Tracing and logging
 A custom Tracer writes one JSON line per step to `traces/<case_id>.jsonl`, using the course
