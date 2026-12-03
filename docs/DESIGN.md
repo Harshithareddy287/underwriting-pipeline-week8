@@ -76,6 +76,11 @@ after recommendation runs.
   retries silently: our own retries (§7) are visible in traces.
 - **Routing:** Sonnet 5 for the simpler steps (intake, enrichment); Opus 5.5 fast for the
   judgment steps (risk scoring, recommendation).
+- **Model fallback:** `FallbackLLM(primary, fallback)` wraps the `LLM` protocol; the fallback model
+  is `UNDERWRITING_MODEL_FALLBACK` (claude-sonnet-4-6, same endpoint and key). It falls back only
+  on temporary errors (timeout, 529 overloaded, `LLMResponseError`), never on authentication
+  errors; if both fail, the fallback's error is raised, chained from the primary's. The
+  orchestrator builds it; retry and escalation stay in §7 (branch 10).
 - **Adapter pattern:** `LLMClient` wraps the Foundry SDK; agents depend only on the `LLM` protocol,
   so `FakeLLMClient` replaces it in tests. Data sources and the credit bureau follow the same pattern.
 - **Testing:** unit tests and CI use `FakeLLMClient` (no real API). Each agent also has a live
