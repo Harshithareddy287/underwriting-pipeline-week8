@@ -100,7 +100,7 @@ after recommendation runs.
   conflict noted.
 
 ## 6. Tracing and logging
-A custom Tracer writes one JSON line per step to `traces/<case_id>.jsonl`, using the course
+A custom tracer (`TraceWriter` in `tracing.py`) writes one JSON line per step to `traces/<case_id>.jsonl`, using the course
 fields (step, agent, input, output, duration_ms, tokens_used, timestamp) plus: `trace_id`/`case_id`
 (link steps and record), `model` (routing/cost audit), `input_source` (data lineage),
 `tokens_in`/`tokens_out` (priced differently), `cost_usd` (Part 4), `attempt` (retries),
@@ -109,13 +109,18 @@ fields (step, agent, input, output, duration_ms, tokens_used, timestamp) plus: `
 **How trace data leaves the agents (adapter/decorator pattern).** Agents return only their
 section, so the orchestrator passes wrapped adapters through the existing `llm` and
 `credit_bureau` parameters:
-- **`TracingLLM`** wraps the LLM: one line per call (per attempt) with model, tokens_in/out,
-  tokens_used, cost_usd, duration_ms, attempt and status; it retries temporary errors via
-  `failure_handling` (§7).
+- **`TracingLLM`** wraps the LLM and writes no lines itself: it collects the model actually used
+  (the fallback deployment when `FallbackLLM` fell back) and the token usage of the calls made
+  during a step, and the orchestrator puts them on that step's line. Branch 10 adds one line per
+  retry attempt (with `attempt`), retrying temporary errors via `failure_handling` (§7).
 - **Retrying, tracing credit bureau wrapper:** its own `credit_check` step (input_source
   `credit_bureau_api`), one line per attempt, so external API latency is visible.
-- **Orchestrator:** one line per agent step: input section(s), output section, duration_ms, status.
-  A step the orchestrator does not run writes a line with status `skipped` and the reason in `error`.
+- **Orchestrator:** one line per agent step: input section(s), output section, duration_ms, status
+  (`ok` when the step returns; `error` with the message when it raises, before the error
+  propagates). A step the orchestrator does not run writes a line with status `skipped` and the
+  reason in `error`. In a missing-fields case the intake line is `ok` (intake succeeded; routing is
+  the orchestrator's decision) and enrichment is `skipped`; `escalated` is reserved for steps that
+  fail after retries (§7).
 
 Agents stay unaware of tracing and retries; their signatures do not change, and unit tests pass
 `FakeLLMClient` directly. Logging uses structlog: readable locally, JSON when `CI=true` or
