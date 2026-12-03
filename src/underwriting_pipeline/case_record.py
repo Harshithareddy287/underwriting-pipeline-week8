@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 CreditTier = Literal["excellent", "good", "fair", "poor"]
 DecisionValue = Literal["APPROVE", "DENY", "REFER"]
+TheftRisk = Literal["low", "medium", "high"]
 
 
 class CaseStatus(StrEnum):
@@ -47,12 +48,38 @@ class Applicant(BaseModel):
     missing_fields: list[str] = Field(default_factory=list)
 
 
-class Enrichment(BaseModel):
-    """External records and the risk flags drawn from them (written by enrichment_agent)."""
+class DrivingRecord(BaseModel):
+    """Driving record for one license number (mock motor vehicle record)."""
 
-    driving_record: list[str] = Field(default_factory=list)
-    claims_history: list[str] = Field(default_factory=list)
-    vehicle_rating: str
+    violations: int = Field(ge=0)
+    at_fault_accidents: int = Field(ge=0)
+    dui_count: int = Field(ge=0)
+
+
+class ClaimsHistory(BaseModel):
+    """Prior insurance claims for one license number."""
+
+    claims_count: int = Field(ge=0)
+    total_paid: float = Field(ge=0)
+
+
+class VehicleRating(BaseModel):
+    """Safety and theft rating for one vehicle (year, make and model)."""
+
+    safety_rating: int = Field(ge=1, le=5)
+    theft_risk: TheftRisk
+
+
+class Enrichment(BaseModel):
+    """External records and the risk flags drawn from them (written by enrichment_agent).
+
+    ``vehicle_rating`` is None when the vehicle is unknown (for example, missing from the
+    application).
+    """
+
+    driving_record: DrivingRecord
+    claims_history: ClaimsHistory
+    vehicle_rating: VehicleRating | None
     risk_flags: list[str] = Field(default_factory=list)
 
 
