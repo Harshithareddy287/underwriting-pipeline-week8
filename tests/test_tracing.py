@@ -16,7 +16,12 @@ from underwriting_pipeline.llm_client import (
     Usage,
 )
 from underwriting_pipeline.model_fallback import FallbackLLM
-from underwriting_pipeline.tracing import TraceRecord, TraceWriter, TracingLLM
+from underwriting_pipeline.tracing import (
+    TraceRecord,
+    TraceWriter,
+    TracingCreditBureau,
+    TracingLLM,
+)
 
 CASE_ID = "APP-001"
 FALLBACK_MODEL = "claude-sonnet-4-6"
@@ -127,9 +132,6 @@ class _TimingOutCreditBureau:
 
 
 def _tracing_credit_bureau(inner):
-    # Imported here so the tests above keep running while TracingCreditBureau does not exist yet.
-    from underwriting_pipeline.tracing import TracingCreditBureau
-
     return TracingCreditBureau(inner, clock=_FakeClock())
 
 

@@ -3,15 +3,19 @@
 ``TraceRecord`` is one line. ``TraceWriter`` appends lines to a case's file. ``TracingLLM``
 wraps the LLM protocol (decorator pattern): it writes no lines itself, but collects the model
 actually used and the token usage of the calls made during a step, so the orchestrator can put
-them on that step's line.
+them on that step's line. ``TracingCreditBureau`` does the same for the credit bureau: it records
+the last credit check (license number, tier, duration, error) for the ``credit_check`` line.
 """
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, computed_field
 
+from underwriting_pipeline.credit_bureau import CreditBureau, CreditReport
 from underwriting_pipeline.llm_client import LLM, LLMResponse, Usage
 
 TraceStatus = Literal["ok", "error", "escalated", "skipped"]
@@ -93,3 +97,41 @@ class TracingLLM:
             tokens_out=self.step_usage.tokens_out + response.usage.tokens_out,
         )
         return response
+
+
+@dataclass(frozen=True)
+class CreditCheck:
+    """One credit bureau call: its input, tier (None on error), duration and error message."""
+
+    license_number: str
+    credit_tier: str | None
+    duration_ms: float
+    error: str | None = None
+
+
+class TracingCreditBureau:
+    """CreditBureau wrapper that times each call and records it as ``last_check``.
+
+    Reports and errors pass through unchanged; an error is recorded, then re-raised.
+    ``start_step()`` clears ``last_check``.
+    """
+
+    def __init__(self, inner: CreditBureau, clock: Callable[[], float]) -> None:
+        self.inner = inner
+        self.clock = clock
+        self.last_check: CreditCheck | None = None
+
+    def start_step(self) -> None:
+        self.last_check = None
+
+    def get_credit_report(self, license_number: str) -> CreditReport:
+        started = self.clock()
+        try:
+            report = self.inner.get_credit_report(license_number)
+        except Exception as error:
+            duration_ms = (self.clock() - started) * 1000
+            self.last_check = CreditCheck(license_number, None, duration_ms, str(error))
+            raise
+        duration_ms = (self.clock() - started) * 1000
+        self.last_check = CreditCheck(license_number, report.credit_tier, duration_ms)
+        return report

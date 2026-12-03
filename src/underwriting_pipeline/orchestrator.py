@@ -2,8 +2,9 @@
 
 Each agent returns its own section; the orchestrator writes it to the CaseRecord with
 ``write_section`` (ownership enforced) and is the only code that sets ``status`` and
-``escalation_reason``. Current steps: intake -> enrichment. Routing: an applicant with missing
-fields is escalated to a person and the later steps are skipped. Every step writes one trace line
+``escalation_reason``. Current steps: intake -> enrichment -> risk scoring (which calls the credit
+bureau). Routing: an applicant with missing fields is escalated to a person and the later steps
+are skipped. Every step writes one trace line
 (DESIGN.md §6): ``ok``, ``error`` (then the error propagates) or ``skipped``. Retry and
 escalation on errors come with failure handling (branch 10).
 """
@@ -19,11 +20,19 @@ from pydantic import BaseModel
 
 from underwriting_pipeline.agents.enrichment_agent import enrichment_agent
 from underwriting_pipeline.agents.intake_agent import intake_agent
+from underwriting_pipeline.agents.risk_scoring_agent import risk_scoring_agent
 from underwriting_pipeline.case_record import CaseRecord, CaseStatus, CaseStore
+from underwriting_pipeline.credit_bureau import CreditBureau, MockCreditBureau
 from underwriting_pipeline.data_sources import DataSources
 from underwriting_pipeline.llm_client import LLM, LLMClient
 from underwriting_pipeline.model_fallback import FallbackLLM, fallback_model_name
-from underwriting_pipeline.tracing import TraceRecord, TraceStatus, TraceWriter, TracingLLM
+from underwriting_pipeline.tracing import (
+    TraceRecord,
+    TraceStatus,
+    TraceWriter,
+    TracingCreditBureau,
+    TracingLLM,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -38,10 +47,11 @@ def build_default_llm() -> FallbackLLM:
 
 @dataclass
 class _StepTracer:
-    """Runs a case's steps and writes one trace line per step."""
+    """Runs a case's steps and writes one trace line per step (plus a credit_check line)."""
 
     record: CaseRecord
     llm: TracingLLM
+    credit_bureau: TracingCreditBureau
     trace_writer: TraceWriter
     clock: Callable[[], float]
 
@@ -53,26 +63,49 @@ class _StepTracer:
         step_input: Any,
         action: Callable[[], Section],
     ) -> Section:
-        """Run ``action`` as one step: trace it ``ok``, or ``error`` and re-raise."""
+        """Run ``action`` as one step: trace it ``ok``, or ``error`` and re-raise.
+
+        If the step called the credit bureau, a ``credit_check`` line is written first and its
+        time is taken out of the step's duration, so step durations add up.
+        """
         self.llm.start_step()
+        self.credit_bureau.start_step()
         started = self.clock()
         try:
             section = action()
         except Exception as error:
-            duration_ms = (self.clock() - started) * 1000
+            duration_ms = self._finish_credit_check(started)
             self._write(
                 step, agent_name, input_source, step_input, None, duration_ms, "error", error
             )
             raise
-        duration_ms = (self.clock() - started) * 1000
+        duration_ms = self._finish_credit_check(started)
         output = section.model_dump(mode="json")
         self._write(step, agent_name, input_source, step_input, output, duration_ms, "ok", None)
         return section
 
     def skip(self, step: str, agent_name: str, input_source: str, reason: str) -> None:
         """Trace a step the orchestrator does not run, with the reason in ``error``."""
-        self.llm.start_step()
-        self._write(step, agent_name, input_source, None, None, 0.0, "skipped", reason)
+        self._write(step, agent_name, input_source, None, None, 0.0, "skipped", reason, llm=False)
+
+    def _finish_credit_check(self, started: float) -> float:
+        """Write the credit_check line if the step made one; return the step's own duration."""
+        duration_ms = (self.clock() - started) * 1000
+        check = self.credit_bureau.last_check
+        if check is None:
+            return duration_ms
+        self._write(
+            "credit_check",
+            "credit_bureau",
+            "credit_bureau_api",
+            check.license_number,
+            check.credit_tier,
+            check.duration_ms,
+            "ok" if check.error is None else "error",
+            check.error,
+            llm=False,
+        )
+        return duration_ms - check.duration_ms
 
     def _write(
         self,
@@ -84,7 +117,10 @@ class _StepTracer:
         duration_ms: float,
         status: TraceStatus,
         error: Exception | str | None,
+        *,
+        llm: bool = True,
     ) -> None:
+        """Write one trace line; ``llm=False`` leaves out the model and tokens (no LLM call)."""
         error_message = str(error) if error is not None else None
         self.trace_writer.write(
             TraceRecord(
@@ -92,14 +128,14 @@ class _StepTracer:
                 case_id=self.record.case_id,
                 step=step,
                 agent=agent_name,
-                model=self.llm.step_model,
+                model=self.llm.step_model if llm else None,
                 input_source=input_source,
                 input=step_input,
                 output=output,
                 timestamp=datetime.now(UTC),
                 duration_ms=duration_ms,
-                tokens_in=self.llm.step_usage.tokens_in,
-                tokens_out=self.llm.step_usage.tokens_out,
+                tokens_in=self.llm.step_usage.tokens_in if llm else 0,
+                tokens_out=self.llm.step_usage.tokens_out if llm else 0,
                 cost_usd=None,
                 attempt=1,
                 status=status,
@@ -124,16 +160,19 @@ def run_case(
     store: CaseStore | None = None,
     trace_writer: TraceWriter | None = None,
     clock: Callable[[], float] | None = None,
+    credit_bureau: CreditBureau | None = None,
 ) -> CaseRecord:
-    """Run one application through intake and enrichment, trace each step, save and return it.
+    """Run one application through intake, enrichment and risk scoring; trace, save, return it.
 
     ``llm=None`` uses ``build_default_llm()``; ``sources=None`` lets enrichment use its default
-    sources; ``store=None`` saves to ``cases/``; ``trace_writer=None`` writes to ``traces/``;
-    ``clock`` (seconds, default ``time.perf_counter``) times each step. The case ends COMPLETED,
-    or NEEDS_HUMAN_REVIEW with ``escalation_reason`` when intake reports missing fields
-    (enrichment is then traced as skipped). Agent errors are traced and propagate.
+    sources; ``credit_bureau=None`` uses ``MockCreditBureau()``; ``store=None`` saves to
+    ``cases/``; ``trace_writer=None`` writes to ``traces/``; ``clock`` (seconds, default
+    ``time.perf_counter``) times each step and the credit check. The case ends COMPLETED, or
+    NEEDS_HUMAN_REVIEW with ``escalation_reason`` when intake reports missing fields (the later
+    steps are then traced as skipped). Errors are traced and propagate.
     """
     store = store if store is not None else CaseStore()
+    clock = clock if clock is not None else time.perf_counter
     tracer = _StepTracer(
         record=CaseRecord(
             case_id=raw_application["application_id"],
@@ -141,8 +180,11 @@ def run_case(
             status=CaseStatus.IN_PROGRESS,
         ),
         llm=TracingLLM(llm if llm is not None else build_default_llm()),
+        credit_bureau=TracingCreditBureau(
+            credit_bureau if credit_bureau is not None else MockCreditBureau(), clock=clock
+        ),
         trace_writer=trace_writer if trace_writer is not None else TraceWriter("traces"),
-        clock=clock if clock is not None else time.perf_counter,
+        clock=clock,
     )
     record = tracer.record
 
@@ -158,6 +200,8 @@ def run_case(
         reason = "missing fields: " + ", ".join(applicant.missing_fields)
         record.escalate(reason)
         tracer.skip("enrichment", "enrichment_agent", "case_record.applicant", reason)
+        tracer.skip("credit_check", "credit_bureau", "credit_bureau_api", reason)
+        tracer.skip("risk_scoring", "risk_scoring_agent", "case_record", reason)
         store.save(record)
         return record
 
@@ -169,6 +213,20 @@ def run_case(
         lambda: enrichment_agent(applicant, llm=tracer.llm, sources=sources),
     )
     record.write_section("enrichment_agent", "enrichment", enrichment)
+
+    risk = tracer.run(
+        "risk_scoring",
+        "risk_scoring_agent",
+        "case_record",
+        {
+            "applicant": applicant.model_dump(mode="json"),
+            "enrichment": enrichment.model_dump(mode="json"),
+        },
+        lambda: risk_scoring_agent(
+            applicant, enrichment, llm=tracer.llm, credit_bureau=tracer.credit_bureau
+        ),
+    )
+    record.write_section("risk_scoring_agent", "risk", risk)
 
     record.status = CaseStatus.COMPLETED
     store.save(record)
