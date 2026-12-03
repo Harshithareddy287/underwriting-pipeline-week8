@@ -1,0 +1,150 @@
+# Underwriting Pipeline — Design
+
+## 1. Overview
+Personal auto insurance underwriting with mock data. Four agents in a fixed workflow
+(prompt chaining + routing):
+
+intake_agent → enrichment_agent → risk_scoring_agent → recommendation_agent
+
+Following Anthropic's *Building Effective Agents*, we use a **workflow** (fixed code paths), not an
+autonomous agent: the steps are fixed and every decision must be auditable. An event-driven/queue
+design (integration article, Use Case 4) was considered; a queue in front of risk scoring is the
+scaling path for high-volume batch (Use Cases 3, 7).
+
+**Build order (per the lab):** each agent built and tested alone (branches 3–6) → intake +
+enrichment connected and traced (7) → risk scoring, then recommendation, added one at a time (8)
+→ failure handling last (10). Tests are written before code (TDD).
+
+## 2. State: shared state store
+Each application has one **CaseRecord** (Pydantic). Agents are standalone functions that return
+their own section; the orchestrator reads inputs from the CaseRecord, calls the agent, and writes
+the result back with `write_section`, which enforces section ownership.
+
+**Why:**
+- **Audit trail:** the whole case (input, enrichment, score, decision) is in one record.
+- **Escalation:** the orchestrator sets `status = NEEDS_HUMAN_REVIEW` when a step fails or data is
+  missing; agents never set status.
+- **Routing:** after intake, if `applicant.missing_fields` is not empty, the orchestrator sets
+  `status = NEEDS_HUMAN_REVIEW`, skips enrichment and risk scoring, and recommendation returns
+  REFER without calling the LLM. This is the routing step of "prompt chaining + routing".
+- **Trace linking and review:** traces share `case_id`; a reviewer sees the whole case in one place.
+- **Decoupling:** agents depend on the record's schema, not on each other's outputs.
+
+**Rejected alternative: message passing.** Case history would be split across handoffs, and
+failure flags would have to be passed through every step by hand.
+
+**Trade-off:** agents could overwrite each other's data. Prevented by section ownership (enforced
+in code) and Pydantic validation on every write.
+
+**Storage:** in memory during a run; saved to `cases/<case_id>.json`.
+
+## 3. Data contract
+
+| Agent | Reads | Writes (owned section) | Model |
+|---|---|---|---|
+| intake_agent | raw_application | applicant: normalized fields, missing_fields | claude-sonnet-5 |
+| enrichment_agent | applicant, mock sources | enrichment: driving record, claims, vehicle rating, risk_flags | claude-sonnet-5 |
+| risk_scoring_agent | applicant, enrichment, mock credit bureau API | risk: credit_tier, risk_score (0.0–1.0), risk_factors, confidence | claude-opus-5-5-fast |
+| recommendation_agent | all sections, status | decision: APPROVE / DENY / REFER, rationale | claude-opus-5-5-fast |
+| Orchestrator | — | case_id, trace_id, status, escalation_reason | — |
+
+**LLM reasoning step per agent:**
+- **intake_agent:** normalizes messy input into structured fields.
+- **enrichment_agent:** interprets the driving, claims and vehicle records into `risk_flags`.
+- **risk_scoring_agent:** produces `risk_score`, `risk_factors` and `confidence`.
+- **recommendation_agent:** proposes the decision and writes the rationale.
+
+```
+intake_agent(raw_application, llm=None) -> Applicant
+enrichment_agent(applicant, llm=None, sources=None) -> Enrichment
+risk_scoring_agent(applicant, enrichment, llm=None, credit_bureau=None) -> RiskAssessment
+recommendation_agent(applicant, enrichment, risk, status, llm=None) -> Decision
+```
+`llm=None` uses the real LLMClient, so `intake_agent(raw_application)` works as the lab shows.
+`llm`, `sources` and `credit_bureau` are passed in so tests can swap them.
+
+**Status values:** NEW → IN_PROGRESS → COMPLETED, or NEEDS_HUMAN_REVIEW if escalated.
+
+## 4. LLM integration
+- Claude on Microsoft Foundry via `AnthropicFoundry` (`api_key` + `base_url` from env). Both
+  deployments share one endpoint and key.
+- Model per agent from env vars (`UNDERWRITING_MODEL_*`); values are Foundry deployment names.
+- **Routing:** Sonnet 5 for the simpler steps (intake, enrichment); Opus 5.5 fast for the
+  judgment steps (risk scoring, recommendation).
+- **Adapter pattern:** `LLMClient` wraps the Foundry SDK; agents depend only on the `LLM` protocol,
+  so `FakeLLMClient` replaces it in tests. Data sources and the credit bureau follow the same pattern.
+- **Testing:** unit tests and CI use `FakeLLMClient` (no real API). Each agent also has a live
+  test (`pytest -m live`, local only) that checks the real model's output is reasonable.
+- **CI:** GitHub Actions runs lint and all unit tests on every push and pull request.
+
+## 5. Guardrails (enforced in code)
+- `risk_score` must be 0.0–1.0 (Pydantic).
+- Recommendation returns **REFER without calling the LLM** if: `missing_fields` is not empty,
+  risk is missing, or status is NEEDS_HUMAN_REVIEW.
+- Otherwise the LLM proposes the decision and rationale; code checks it against the bands
+  (< 0.35 APPROVE, 0.35–0.70 REFER, > 0.70 DENY). On conflict, the result is REFER, with the
+  conflict noted.
+- If `risk.confidence` < 0.5, the result is REFER (the model is unsure).
+
+## 6. Tracing and logging
+A custom Tracer writes one JSON line per step to `traces/<case_id>.jsonl`, using the course
+fields (step, agent, input, output, duration_ms, tokens_used, timestamp) plus: `trace_id`/`case_id`
+(link steps and record), `model` (routing/cost audit), `input_source` (data lineage),
+`tokens_in`/`tokens_out` (priced differently), `cost_usd` (Part 4), `attempt` (retries),
+`status` (ok / error / escalated), `error` (reason). `tokens_used` = `tokens_in + tokens_out`.
+
+The credit bureau call is its own step (`credit_check`, input_source `credit_bureau_api`), so
+external API latency is visible. Logging uses structlog: readable locally, JSON when `CI=true`
+or `LOG_FORMAT=json`.
+
+`scripts/show_trace.py` prints a case's trace as a readable table (used for the Part 3
+screenshots).
+
+## 7. Failure handling (integration article, Use Case 5)
+- **Timeouts** on every external call (credit bureau ~3 s; LLM client timeout), so nothing blocks
+  indefinitely.
+- **Retry** each external call (LLM and credit bureau) up to 3 attempts, waiting 1 s then 2 s.
+  Only temporary errors are retried (timeouts, rate limits, invalid JSON); permanent errors
+  (authentication, configuration) escalate immediately.
+- **Escalate** after the final failure: `risk = None` (if risk scoring failed),
+  `status = NEEDS_HUMAN_REVIEW`, `escalation_reason` set.
+- **Fall back:** the remaining LLM steps are skipped; recommendation returns REFER without the LLM.
+- **Missing data** is routed the same way (see §2 Routing): if intake reports `missing_fields`,
+  enrichment and risk scoring are skipped and recommendation returns REFER without the LLM.
+- Result: no crash, no guessed score, no silent wrong answer. Every failure is traced and sent to
+  a person.
+- **Part 5 demo:** APP-004 (credit bureau timeout on every attempt) shows retry → escalate →
+  REFER; APP-005 shows recovery on attempt 2.
+
+## 8. Test applications
+Data files: `data/applications.json`, `data/mock_sources.json`, `data/mock_credit_bureau.json`
+(linked by license number).
+
+| Case | Profile | Expected |
+|---|---|---|
+| APP-001 | Clean, experienced driver | APPROVE |
+| APP-002 | Newer driver, minor violation, high mileage | REFER |
+| APP-003 | DUI + multiple at-fault claims | DENY |
+| APP-004 | Clean profile; credit bureau times out on every attempt | Escalate → REFER |
+| APP-005 | Clean profile; credit bureau times out once, then succeeds | Recovers → APPROVE |
+| APP-006 | Incomplete application (missing required fields) | Intake flags missing fields → REFER (later steps skipped) |
+| APP-007 | Young, newly licensed, high-theft car, poor credit | DENY |
+| APP-008 | Clean profile, very messy formatting | APPROVE |
+
+APP-001, APP-002 and APP-003 are the three Part 3 traces (one per decision).
+
+## 9. Cost and latency method
+- Foundry prices per million input/output tokens per deployment, in `config/pricing.json` (with
+  the date checked).
+- Cost per step = tokens_in × input price + tokens_out × output price; cost per case = sum.
+- Latency per case = sum of step `duration_ms` (the steps run one after another).
+- Real-time target used for the verdict: under 5 s per case (stated assumption). Batch: no
+  per-case limit; judged on cost per 1,000 cases.
+- Results and the real-time vs batch conclusion: `docs/COST_LATENCY.md`.
+
+## 10. Assumptions
+- **Mock data only:** no datasets were provided, and real underwriting data (MVRs, claims,
+  credit) needs licensed access.
+- **Replaceable sources:** mock sources and the mock credit bureau (with configurable latency and
+  a timeout fault flag) sit behind adapters, so a real provider could replace them without
+  changing the agents.
