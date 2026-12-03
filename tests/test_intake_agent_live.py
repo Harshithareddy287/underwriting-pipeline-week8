@@ -1,66 +1,93 @@
-"""Live tests: intake_agent with the real model. Run locally with `pytest -m live`."""
+"""Live tests: intake_agent with the real model. Run locally with `pytest -m live -v -rs`.
 
-import json
-import os
+Each application is sent to the model once per module (cached), so there are three real calls.
+"""
+
 from datetime import date
-from pathlib import Path
+from functools import cache
 
 import pytest
 
 from underwriting_pipeline.agents.intake_agent import intake_agent
+from underwriting_pipeline.case_record import Applicant
 
 pytestmark = pytest.mark.live
 
-DATA_FILE = Path(__file__).resolve().parents[1] / "data" / "applications.json"
 REQUIRED_ENV_VARS = [
     "ANTHROPIC_FOUNDRY_API_KEY",
     "ANTHROPIC_FOUNDRY_BASE_URL",
     "UNDERWRITING_MODEL_INTAKE",
 ]
 
+# Vehicle make/model are compared lowercase; mileage within 5% (pytest.approx inside the dict).
+APP_001_KEY_FIELDS = {
+    "full_name": "Jane Doe",
+    "date_of_birth": date(1985, 3, 15),
+    "years_licensed": 20,
+    "vehicle_year": 2019,
+    "vehicle_make": "honda",
+    "vehicle_model": "civic",
+    "annual_mileage": pytest.approx(12000, rel=0.05),
+    "coverage_requested": "full",
+    "missing_fields": [],
+}
 
-@pytest.fixture(scope="module", autouse=True)
-def require_live_env():
-    missing = [name for name in REQUIRED_ENV_VARS if not os.environ.get(name)]
-    if missing:
-        pytest.skip(
-            "Live test needs env vars: "
-            + ", ".join(missing)
-            + " (run: set -a; source .env; set +a)"
-        )
+APP_008_KEY_FIELDS = {
+    "full_name": "Maria Garcia",
+    "date_of_birth": date(1985, 3, 15),
+    "years_licensed": 20,
+    "vehicle_year": 2020,
+    "vehicle_make": "toyota",
+    "vehicle_model": "camry",
+    "annual_mileage": pytest.approx(20000, rel=0.05),
+    "coverage_requested": "full",
+    "missing_fields": [],
+}
 
-
-def load_application(application_id: str) -> dict:
-    applications = json.loads(DATA_FILE.read_text(encoding="utf-8"))
-    return next(item for item in applications if item["application_id"] == application_id)
-
-
-@pytest.mark.parametrize(
-    ("application_id", "full_name", "vehicle", "annual_mileage"),
-    [
-        ("APP-001", "Jane Doe", (2019, "honda", "civic"), 12000),
-        ("APP-008", "Maria Garcia", (2020, "toyota", "camry"), 20000),
-    ],
-)
-def test_intake_agent_normalizes_complete_application(
-    application_id, full_name, vehicle, annual_mileage
-):
-    applicant = intake_agent(load_application(application_id))
-
-    assert applicant.full_name == full_name
-    assert applicant.date_of_birth == date(1985, 3, 15)
-    assert applicant.years_licensed == 20
-    assert applicant.vehicle_year == vehicle[0]
-    assert (applicant.vehicle_make or "").lower() == vehicle[1]
-    assert (applicant.vehicle_model or "").lower() == vehicle[2]
-    assert applicant.annual_mileage == pytest.approx(annual_mileage, rel=0.05)
-    assert applicant.coverage_requested == "full"
-    assert applicant.missing_fields == []
+APP_006_REQUIRED_MISSING = {"date_of_birth", "vehicle_year", "vehicle_make", "vehicle_model"}
 
 
-def test_intake_agent_flags_missing_fields_in_incomplete_application():
-    applicant = intake_agent(load_application("APP-006"))
+def _key_fields(applicant: Applicant) -> dict:
+    return {
+        "full_name": applicant.full_name,
+        "date_of_birth": applicant.date_of_birth,
+        "years_licensed": applicant.years_licensed,
+        "vehicle_year": applicant.vehicle_year,
+        "vehicle_make": (applicant.vehicle_make or "").lower(),
+        "vehicle_model": (applicant.vehicle_model or "").lower(),
+        "annual_mileage": applicant.annual_mileage,
+        "coverage_requested": applicant.coverage_requested,
+        "missing_fields": applicant.missing_fields,
+    }
 
-    assert {"date_of_birth", "vehicle_year", "vehicle_make", "vehicle_model"} <= set(
-        applicant.missing_fields
-    )
+
+@pytest.fixture(scope="module")
+def real_intake(skip_without_env, applications_by_id):
+    skip_without_env(REQUIRED_ENV_VARS)
+
+    @cache
+    def _run(application_id: str) -> Applicant:
+        return intake_agent(applications_by_id[application_id])
+
+    return _run
+
+
+# ---------- intake_agent: real model ----------
+
+
+def test_real_intake_agent_clean_application_normalizes_key_fields(real_intake):
+    applicant = real_intake("APP-001")
+
+    assert _key_fields(applicant) == APP_001_KEY_FIELDS
+
+
+def test_real_intake_agent_very_messy_application_normalizes_key_fields(real_intake):
+    applicant = real_intake("APP-008")
+
+    assert _key_fields(applicant) == APP_008_KEY_FIELDS
+
+
+def test_real_intake_agent_incomplete_application_lists_dob_and_vehicle_as_missing(real_intake):
+    applicant = real_intake("APP-006")
+
+    assert APP_006_REQUIRED_MISSING <= set(applicant.missing_fields)

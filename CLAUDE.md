@@ -70,6 +70,12 @@ Lab: multi-agent insurance underwriting pipeline (personal auto, mock data only)
   assert exact behaviour; live tests assert reasonable properties/ranges, not exact wording.
 - Before finishing: ruff check, ruff format --check, pytest.
 - Use the existing .venv with pip; do not use uv (no uv.lock).
+- Tests follow .claude/skills/underwriting-unit-testing/SKILL.md (TDD, one assert per test,
+  unit_condition_expected names, visible AAA, fakes over mocks, live tests named test_real_*).
+- Keep test counts proportionate: about 10–20 unit tests per agent. Prefer one whole-value
+  compare when the behaviour is the whole result; parametrize per field only when field-level
+  failures matter. Cover guardrails, boundaries and failure paths first. Live tests: 1–3 per
+  agent (test functions may share one cached API call).
 - Never create or edit .env, never commit secrets, never print API keys.
 
 ## Branch plan
