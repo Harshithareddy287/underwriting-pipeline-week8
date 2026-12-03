@@ -72,10 +72,11 @@ Lab: multi-agent insurance underwriting pipeline (personal auto, mock data only)
 - Use the existing .venv with pip; do not use uv (no uv.lock).
 - Tests follow .claude/skills/underwriting-unit-testing/SKILL.md (TDD, one assert per test,
   unit_condition_expected names, visible AAA, fakes over mocks, live tests named test_real_*).
-- Keep test counts proportionate: about 10–20 unit tests per agent. Prefer one whole-value
-  compare when the behaviour is the whole result; parametrize per field only when field-level
-  failures matter. Cover guardrails, boundaries and failure paths first. Live tests: 1–3 per
-  agent (test functions may share one cached API call).
+- Coverage over counts: every behaviour, guardrail, boundary and failure path in the skill's
+  edge-case checklist must have a test — never skip a needed case to stay under a number.
+  As a guideline against padding: roughly 10–20 unit tests per agent and 1–3 live tests per
+  agent (they may share one cached API call); prefer one whole-value compare when the
+  behaviour is the whole result, and parametrize per field only when field-level failures matter.
 - Never create or edit .env, never commit secrets, never print API keys.
 
 ## Branch plan
