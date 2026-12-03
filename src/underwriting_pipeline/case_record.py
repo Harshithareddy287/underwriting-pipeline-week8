@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 CreditTier = Literal["excellent", "good", "fair", "poor"]
 DecisionValue = Literal["APPROVE", "DENY", "REFER"]
 TheftRisk = Literal["low", "medium", "high"]
+CoverageType = Literal["full", "liability"]
 
 
 class CaseStatus(StrEnum):
@@ -45,6 +46,7 @@ class Applicant(BaseModel):
     vehicle_make: str | None = None
     vehicle_model: str | None = None
     annual_mileage: int | None = Field(default=None, ge=0)
+    coverage_requested: CoverageType | None = None
     missing_fields: list[str] = Field(default_factory=list)
 
 
