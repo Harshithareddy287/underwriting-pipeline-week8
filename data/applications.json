@@ -1,0 +1,90 @@
+[
+  {
+    "application_id": "APP-001",
+    "name": "jane DOE",
+    "dob": "03/15/1985",
+    "license_number": "TX-D1000001",
+    "license_state": "tx",
+    "years_licensed": "20 years",
+    "vehicle": "2019 honda civic",
+    "annual_mileage": "12k miles",
+    "coverage_requested": "full coverage"
+  },
+  {
+    "application_id": "APP-002",
+    "name": "Kevin Brooks",
+    "dob": "06/02/2001",
+    "license_number": "TX-D1000002",
+    "license_state": "TX",
+    "years_licensed": "2",
+    "vehicle": "2018 Toyota Corolla",
+    "annual_mileage": "28,000 miles",
+    "coverage_requested": "full coverage"
+  },
+  {
+    "application_id": "APP-003",
+    "name": "robert hale",
+    "dob": "11/09/1979",
+    "license_number": "TX-D1000003",
+    "license_state": "Texas",
+    "years_licensed": "25 yrs",
+    "vehicle": "2016 ford f-150",
+    "annual_mileage": "15000",
+    "coverage_requested": "liability"
+  },
+  {
+    "application_id": "APP-004",
+    "name": "Emily Chen",
+    "dob": "07/22/1988",
+    "license_number": "TX-D1000004",
+    "license_state": "TX",
+    "years_licensed": "15 years",
+    "vehicle": "2020 subaru outback",
+    "annual_mileage": "11k",
+    "coverage_requested": "full coverage"
+  },
+  {
+    "application_id": "APP-005",
+    "name": "daniel PARK",
+    "dob": "01/30/1983",
+    "license_number": "TX-D1000005",
+    "license_state": "tx",
+    "years_licensed": "22 years",
+    "vehicle": "2021 Honda Accord",
+    "annual_mileage": "10,500 miles",
+    "coverage_requested": "full coverage"
+  },
+  {
+    "application_id": "APP-006",
+    "name": "Sam Lee",
+    "dob": null,
+    "license_number": "CA-D1000006",
+    "license_state": "CA",
+    "years_licensed": "8",
+    "vehicle": "",
+    "annual_mileage": "10000",
+    "coverage_requested": "liability"
+  },
+  {
+    "application_id": "APP-007",
+    "name": "tyler reed",
+    "dob": "04/18/2006",
+    "license_number": "TX-D1000007",
+    "license_state": "TX",
+    "years_licensed": "1 year",
+    "vehicle": "2023 dodge charger",
+    "annual_mileage": "18k miles",
+    "coverage_requested": "full coverage"
+  },
+  {
+    "application_id": "APP-008",
+    "name": "  MARIA   GARCIA ",
+    "dob": "15-Mar-1985",
+    "license_number": "FL-D1000008",
+    "license_state": "Florida",
+    "years_licensed": "TWENTY",
+    "vehicle": "2020   TOYOTA camry",
+    "annual_mileage": "TWENTY THOUSAND MILES",
+    "coverage_requested": "Full"
+  }
+]
