@@ -22,11 +22,12 @@ the result back with `write_section`, which enforces section ownership.
 
 **Why:**
 - **Audit trail:** the whole case (input, enrichment, score, decision) is in one record.
-- **Escalation:** the orchestrator sets `status = NEEDS_HUMAN_REVIEW` when a step fails or data is
-  missing; agents never set status.
+- **Escalation:** the orchestrator sets `status = NEEDS_HUMAN_REVIEW` and `escalation_reason` when
+  a step fails or data is missing; agents never set status.
 - **Routing:** after intake, if `applicant.missing_fields` is not empty, the orchestrator sets
-  `status = NEEDS_HUMAN_REVIEW`, skips enrichment and risk scoring, and recommendation returns
-  REFER without calling the LLM. This is the routing step of "prompt chaining + routing".
+  `status = NEEDS_HUMAN_REVIEW` with `escalation_reason = "missing fields: <list>"`, skips
+  enrichment and risk scoring (traced as `skipped`), and recommendation returns REFER without
+  calling the LLM. This is the routing step of "prompt chaining + routing".
 - **Trace linking and review:** traces share `case_id`; a reviewer sees the whole case in one place.
 - **Decoupling:** agents depend on the record's schema, not on each other's outputs.
 
@@ -63,12 +64,16 @@ recommendation_agent(applicant, enrichment, risk, status, llm=None) -> Decision
 `llm=None` uses the real LLMClient, so `intake_agent(raw_application)` works as the lab shows.
 `llm`, `sources` and `credit_bureau` are passed in so tests can swap them.
 
-**Status values:** NEW → IN_PROGRESS → COMPLETED, or NEEDS_HUMAN_REVIEW if escalated.
+**Status values:** NEW → IN_PROGRESS → COMPLETED, or NEEDS_HUMAN_REVIEW if escalated. An ordinary
+REFER from the bands (e.g. APP-002) ends COMPLETED; an escalated case stays NEEDS_HUMAN_REVIEW
+after recommendation runs.
 
 ## 4. LLM integration
 - Claude on Microsoft Foundry via `AnthropicFoundry` (`api_key` + `base_url` from env). Both
   deployments share one endpoint and key.
 - Model per agent from env vars (`UNDERWRITING_MODEL_*`); values are Foundry deployment names.
+- Client timeout from `UNDERWRITING_LLM_TIMEOUT_SECONDS`; SDK `max_retries=0`, so the SDK never
+  retries silently: our own retries (§7) are visible in traces.
 - **Routing:** Sonnet 5 for the simpler steps (intake, enrichment); Opus 5.5 fast for the
   judgment steps (risk scoring, recommendation).
 - **Adapter pattern:** `LLMClient` wraps the Foundry SDK; agents depend only on the `LLM` protocol,
@@ -91,11 +96,22 @@ A custom Tracer writes one JSON line per step to `traces/<case_id>.jsonl`, using
 fields (step, agent, input, output, duration_ms, tokens_used, timestamp) plus: `trace_id`/`case_id`
 (link steps and record), `model` (routing/cost audit), `input_source` (data lineage),
 `tokens_in`/`tokens_out` (priced differently), `cost_usd` (Part 4), `attempt` (retries),
-`status` (ok / error / escalated), `error` (reason). `tokens_used` = `tokens_in + tokens_out`.
+`status` (ok / error / escalated / skipped), `error` (reason). `tokens_used` = `tokens_in + tokens_out`.
 
-The credit bureau call is its own step (`credit_check`, input_source `credit_bureau_api`), so
-external API latency is visible. Logging uses structlog: readable locally, JSON when `CI=true`
-or `LOG_FORMAT=json`.
+**How trace data leaves the agents (adapter/decorator pattern).** Agents return only their
+section, so the orchestrator passes wrapped adapters through the existing `llm` and
+`credit_bureau` parameters:
+- **`TracingLLM`** wraps the LLM: one line per call (per attempt) with model, tokens_in/out,
+  tokens_used, cost_usd, duration_ms, attempt and status; it retries temporary errors via
+  `failure_handling` (§7).
+- **Retrying, tracing credit bureau wrapper:** its own `credit_check` step (input_source
+  `credit_bureau_api`), one line per attempt, so external API latency is visible.
+- **Orchestrator:** one line per agent step: input section(s), output section, duration_ms, status.
+  A step the orchestrator does not run writes a line with status `skipped` and the reason in `error`.
+
+Agents stay unaware of tracing and retries; their signatures do not change, and unit tests pass
+`FakeLLMClient` directly. Logging uses structlog: readable locally, JSON when `CI=true` or
+`LOG_FORMAT=json`.
 
 `scripts/show_trace.py` prints a case's trace as a readable table (used for the Part 3
 screenshots).
@@ -103,14 +119,18 @@ screenshots).
 ## 7. Failure handling (integration article, Use Case 5)
 - **Timeouts** on every external call (credit bureau ~3 s; LLM client timeout), so nothing blocks
   indefinitely.
-- **Retry** each external call (LLM and credit bureau) up to 3 attempts, waiting 1 s then 2 s.
-  Only temporary errors are retried (timeouts, rate limits, invalid JSON); permanent errors
-  (authentication, configuration) escalate immediately.
-- **Escalate** after the final failure: `risk = None` (if risk scoring failed),
-  `status = NEEDS_HUMAN_REVIEW`, `escalation_reason` set.
-- **Fall back:** the remaining LLM steps are skipped; recommendation returns REFER without the LLM.
-- **Missing data** is routed the same way (see §2 Routing): if intake reports `missing_fields`,
-  enrichment and risk scoring are skipped and recommendation returns REFER without the LLM.
+- **Retry:** `failure_handling.py` holds the retry function and the temporary vs permanent error
+  lists; the `TracingLLM` and credit bureau wrappers (§6) use it. Each external call gets up to
+  3 attempts, waiting 1 s then 2 s. Only temporary errors are retried (timeouts, rate limits,
+  invalid JSON); permanent errors (authentication, configuration) are not retried.
+- **Escalate:** after the final attempt (or a permanent error) the error propagates out of the
+  agent; the orchestrator catches it, sets `status = NEEDS_HUMAN_REVIEW` and `escalation_reason`,
+  and traces the step as `escalated`.
+- **Sections:** the failed step's section and all skipped sections stay None (APP-004: `risk = None`).
+- **Fall back:** the remaining LLM steps are skipped (traced `skipped`); recommendation returns
+  REFER without the LLM; status stays NEEDS_HUMAN_REVIEW.
+- **Missing data** is routed the same way (see §2 Routing): `escalation_reason = "missing fields:
+  <list>"`, enrichment and risk scoring are skipped, and recommendation returns REFER without the LLM.
 - Result: no crash, no guessed score, no silent wrong answer. Every failure is traced and sent to
   a person.
 - **Part 5 demo:** APP-004 (credit bureau timeout on every attempt) shows retry → escalate →
@@ -140,6 +160,8 @@ APP-001, APP-002 and APP-003 are the three Part 3 traces (one per decision).
 - Latency per case = sum of step `duration_ms` (the steps run one after another).
 - Real-time target used for the verdict: under 5 s per case (stated assumption). Batch: no
   per-case limit; judged on cost per 1,000 cases.
+- Failure path: APP-004's worst case (~3 × 3 s timeouts + 1 s + 2 s waits ≈ 12 s for the credit
+  check alone) exceeds the 5 s real-time target, a point for the Part 4 verdict.
 - Results and the real-time vs batch conclusion: `docs/COST_LATENCY.md`.
 
 ## 10. Assumptions

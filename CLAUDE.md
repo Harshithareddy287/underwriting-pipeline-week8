@@ -33,7 +33,7 @@ Lab: multi-agent insurance underwriting pipeline (personal auto, mock data only)
   poor credit → DENY; APP-008 clean but very messy formatting → APPROVE.
 - Tracing: custom Tracer, one JSON line per step in traces/<case_id>.jsonl. Fields: trace_id,
   case_id, step, agent, model, input_source, input, output, timestamp, duration_ms, tokens_used
-  (= tokens_in + tokens_out), tokens_in, tokens_out, cost_usd, attempt, status (ok/error/escalated), error.
+  (= tokens_in + tokens_out), tokens_in, tokens_out, cost_usd, attempt, status (ok/error/escalated/skipped), error.
 - Logging: structlog. Readable console locally; JSON lines when CI=true or LOG_FORMAT=json.
 - Failure handling: timeouts on every external call; retry temporary errors up to 3 attempts
   (waits 1 s then 2 s); permanent errors escalate immediately; on escalation: risk=None,
@@ -69,6 +69,7 @@ Lab: multi-agent insurance underwriting pipeline (personal auto, mock data only)
   guardrail edge cases, and one live test (@pytest.mark.live). Unit tests use FakeLLMClient and
   assert exact behaviour; live tests assert reasonable properties/ranges, not exact wording.
 - Before finishing: ruff check, ruff format --check, pytest.
+- Use the existing .venv with pip; do not use uv (no uv.lock).
 - Never create or edit .env, never commit secrets, never print API keys.
 
 ## Branch plan
