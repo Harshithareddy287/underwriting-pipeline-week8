@@ -24,7 +24,7 @@ from underwriting_pipeline.tracing import (
 )
 
 CASE_ID = "APP-001"
-FALLBACK_MODEL = "claude-sonnet-4-6"
+FALLBACK_MODEL = "gpt-6-sol"
 LICENSE_NUMBER = "TX-D1000001"
 CREDIT_REPORT = CreditReport(credit_tier="good")
 TIMEOUT_MESSAGE = "Credit bureau timed out"

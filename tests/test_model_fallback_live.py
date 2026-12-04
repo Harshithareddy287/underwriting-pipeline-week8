@@ -11,6 +11,7 @@ import pytest
 from pydantic import BaseModel
 
 from underwriting_pipeline.model_fallback import FallbackLLM, fallback_model_name
+from underwriting_pipeline.openai_client import OpenAIClient
 
 pytestmark = pytest.mark.live
 
@@ -35,9 +36,6 @@ class _TimingOutPrimary:
 
 
 def test_real_fallback_model_answers_when_primary_fails(skip_without_env):
-    # Imported here so the default (non-live) run still collects this file before green.
-    from underwriting_pipeline.openai_client import OpenAIClient
-
     skip_without_env(REQUIRED_ENV_VARS)
     llm = FallbackLLM(_TimingOutPrimary(), OpenAIClient(model=fallback_model_name()))
 

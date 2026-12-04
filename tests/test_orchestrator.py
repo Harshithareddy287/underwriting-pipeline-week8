@@ -24,6 +24,7 @@ from underwriting_pipeline.case_record import (
 from underwriting_pipeline.credit_bureau import CreditBureauTimeoutError, CreditReport
 from underwriting_pipeline.llm_client import LLMClient, LLMConfigError, LLMResponseError, Usage
 from underwriting_pipeline.model_fallback import FALLBACK_MODEL_ENV_VAR, FallbackLLM
+from underwriting_pipeline.openai_client import OpenAIClient
 from underwriting_pipeline.orchestrator import build_default_llm, run_case
 from underwriting_pipeline.tracing import TraceWriter
 
@@ -831,9 +832,6 @@ def test_build_default_llm_primary_uses_per_agent_models(monkeypatch):
 
 
 def test_build_default_llm_fallback_is_openai_client_with_fallback_model(monkeypatch):
-    # Imported here so the tests above keep running while openai_client.py does not exist yet.
-    from underwriting_pipeline.openai_client import OpenAIClient
-
     monkeypatch.setenv(FALLBACK_MODEL_ENV_VAR, FALLBACK_MODEL)
 
     llm = build_default_llm()

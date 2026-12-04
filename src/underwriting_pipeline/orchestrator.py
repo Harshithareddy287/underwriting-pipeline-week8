@@ -28,6 +28,7 @@ from underwriting_pipeline.credit_bureau import CreditBureau, MockCreditBureau
 from underwriting_pipeline.data_sources import DataSources
 from underwriting_pipeline.llm_client import LLM, LLMClient
 from underwriting_pipeline.model_fallback import FallbackLLM, fallback_model_name
+from underwriting_pipeline.openai_client import OpenAIClient
 from underwriting_pipeline.tracing import (
     TraceRecord,
     TraceStatus,
@@ -44,7 +45,7 @@ def build_default_llm() -> FallbackLLM:
 
     Raises LLMConfigError when the fallback model env var is missing (fail fast, before any case).
     """
-    return FallbackLLM(LLMClient(), LLMClient(model=fallback_model_name()))
+    return FallbackLLM(LLMClient(), OpenAIClient(model=fallback_model_name()))
 
 
 @dataclass
