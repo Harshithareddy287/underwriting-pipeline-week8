@@ -432,3 +432,80 @@ def test_main_trace_json_prints_raw_lines(tmp_path, capsys):
     _main(tmp_path, ["trace", "APP-001", "--json"])
 
     assert capsys.readouterr().out.splitlines() == trace_path.read_text().splitlines()
+
+
+# ---------- underwriting analyze ----------
+
+# Two priced steps per case: 2,500 ms, 300 in / 70 out, $0.0004 + $0.0036 = $0.004, APPROVE.
+PRICED_STEPS = [
+    (("intake", "intake_agent", "claude-sonnet-5", 1000.0, 100, 20, APPLICANT_OUTPUT), 0.0004),
+    (("recommendation", "recommendation_agent", "claude-opus-5-5-fast", 1500.0, 200, 50,
+      DECISION_OUTPUT), 0.0036),
+]  # fmt: skip
+
+
+def _write_priced_trace(tmp_path, case_id):
+    writer = TraceWriter(tmp_path / "traces")
+    for step, cost in PRICED_STEPS:
+        writer.write(_trace_record(case_id, *step).model_copy(update={"cost_usd": cost}))
+
+
+def _analysis_row(case_id) -> list[str]:
+    return [case_id, "COMPLETED", "APPROVE", "2500.0", "300", "70", "0.004000"]
+
+
+def test_main_analyze_ids_exits_0(tmp_path):
+    _write_priced_trace(tmp_path, "APP-001")
+
+    exit_code = _main(tmp_path, ["analyze", "APP-001"])
+
+    assert exit_code == 0
+
+
+def test_main_analyze_ids_prints_a_row_per_case(tmp_path, capsys):
+    _write_priced_trace(tmp_path, "APP-001")
+    _write_priced_trace(tmp_path, "APP-002")
+
+    _main(tmp_path, ["analyze", "APP-001", "APP-002"])
+
+    rows = _split_lines(capsys.readouterr().out)
+    assert [_analysis_row("APP-001") in rows, _analysis_row("APP-002") in rows] == [True, True]
+
+
+def test_main_analyze_ids_leaves_out_cases_not_named(tmp_path, capsys):
+    _write_priced_trace(tmp_path, "APP-001")
+    _write_priced_trace(tmp_path, "APP-002")
+
+    _main(tmp_path, ["analyze", "APP-001"])
+
+    assert _analysis_row("APP-002") not in _split_lines(capsys.readouterr().out)
+
+
+def test_main_analyze_all_includes_every_trace_in_folder(tmp_path, capsys):
+    _write_priced_trace(tmp_path, "APP-001")
+    _write_priced_trace(tmp_path, "APP-003")
+
+    _main(tmp_path, ["analyze", "--all"])
+
+    rows = _split_lines(capsys.readouterr().out)
+    assert [_analysis_row("APP-001") in rows, _analysis_row("APP-003") in rows] == [True, True]
+
+
+def test_main_analyze_missing_trace_exits_1(tmp_path):
+    _write_priced_trace(tmp_path, "APP-001")
+
+    exit_code = _main(tmp_path, ["analyze", "APP-001", "APP-404"])
+
+    assert exit_code == 1
+
+
+def test_main_analyze_missing_trace_names_the_file(tmp_path, capsys):
+    _main(tmp_path, ["analyze", "APP-404"])
+
+    assert str(tmp_path / "traces" / "APP-404.jsonl") in capsys.readouterr().err
+
+
+def test_main_analyze_all_with_no_traces_exits_1(tmp_path):
+    exit_code = _main(tmp_path, ["analyze", "--all"])
+
+    assert exit_code == 1

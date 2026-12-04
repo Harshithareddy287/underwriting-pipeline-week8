@@ -147,7 +147,8 @@ Agents stay unaware of tracing and retries; their signatures do not change, and 
   screenshots): a header (case, trace_id, final status and decision when known), one row per step
   with totals, and an "Outputs" section summarising each step's output or skip/error reason.
   `--detail` adds each step's full input and output; `--json` prints the raw lines.
-- `underwriting analyze` (cost and latency, §9) comes in branch 9.
+- `underwriting analyze APP-001 APP-002` or `underwriting analyze --all` (every trace in
+  `traces/`): the cost and latency tables of §9. A missing trace exits 1 with a clear message.
 
 ## 7. Failure handling (integration article, Use Case 5)
 - **Timeouts** on every external call (credit bureau ~3 s; LLM client timeout), so nothing blocks
@@ -187,15 +188,29 @@ Data files: `data/applications.json`, `data/mock_sources.json`, `data/mock_credi
 APP-001, APP-002 and APP-003 are the three Part 3 traces (one per decision).
 
 ## 9. Cost and latency method
-- Foundry prices per million input/output tokens per deployment, in `config/pricing.json` (with
-  the date checked).
-- Cost per step = tokens_in × input price + tokens_out × output price; cost per case = sum.
+- **Prices** live in `config/pricing.json`: provider list prices (Anthropic, OpenAI) in USD per
+  1M input and output tokens per model, with an `as_of` date. Azure billing may differ slightly.
+  Models: claude-sonnet-5 (intake, enrichment), claude-opus-5-5-fast (risk scoring,
+  recommendation) and gpt-6-sol (the fallback, §4).
+- `pricing.py`: `load_pricing()` and `cost_usd(pricing, model, tokens_in, tokens_out)`. A model is
+  matched by its exact key, otherwise by the longest key its name starts with (a dated name such
+  as `gpt-6-sol-2026-11-01` → `gpt-6-sol`). No model (no LLM call) costs 0.0; an unknown model
+  gives None.
+- Cost per step = tokens_in × input price + tokens_out × output price (per 1M tokens); cost per
+  case = sum. The orchestrator writes `cost_usd` on every trace line; an unknown model gives None
+  and a structlog warning, and the case still runs.
 - Latency per case = sum of step `duration_ms` (the steps run one after another).
 - Real-time target used for the verdict: under 5 s per case (stated assumption). Batch: no
   per-case limit; judged on cost per 1,000 cases.
+- `analysis.py` (pure functions over trace lines) and `underwriting analyze` report: per case
+  (total ms, tokens in/out, cost, status/decision); per step (average ms, tokens and cost, and its
+  share of total cost and time); overall (average, min and max case latency and cost); the cases
+  over the 5 s target; projected cost per 1,000 and per 100,000 applications; and sequential batch
+  throughput (applications per hour at the average latency).
 - Failure path: APP-004's worst case (~3 × 3 s timeouts + 1 s + 2 s waits ≈ 12 s for the credit
   check alone) exceeds the 5 s real-time target, a point for the Part 4 verdict.
-- Results and the real-time vs batch conclusion: `docs/COST_LATENCY.md`.
+- Results and the real-time vs batch conclusion: `docs/COST_LATENCY.md`, written after the real
+  run.
 
 ## 10. Assumptions
 - **Mock data only:** no datasets were provided, and real underwriting data (MVRs, claims,

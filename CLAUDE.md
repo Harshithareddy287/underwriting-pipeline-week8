@@ -52,10 +52,10 @@ Lab: multi-agent insurance underwriting pipeline (personal auto, mock data only)
 - Modules: case_record.py, llm_client.py, data_sources.py, credit_bureau.py,
   agents/intake_agent.py, agents/enrichment_agent.py, agents/risk_scoring_agent.py,
   agents/recommendation_agent.py, orchestrator.py, tracing.py, logging_config.py,
-  failure_handling.py, model_fallback.py, openai_client.py, cli.py
+  failure_handling.py, model_fallback.py, openai_client.py, pricing.py, analysis.py, cli.py
 - CLI (no scripts/): src/underwriting_pipeline/cli.py, installed as `underwriting`
-  ([project.scripts]): `underwriting run <ids>|--all`, `underwriting trace <id> [--detail|--json]`;
-  `underwriting analyze` comes in branch 9
+  ([project.scripts]): `underwriting run <ids>|--all`, `underwriting trace <id> [--detail|--json]`,
+  `underwriting analyze <ids>|--all` (cost and latency)
 - Config: config/pricing.json. Docs: docs/DESIGN.md, docs/COST_LATENCY.md
 - Tests: tests/test_<module_name>.py (e.g. tests/test_intake_agent.py); live tests in
   tests/test_<module_name>_live.py
