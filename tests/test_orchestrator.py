@@ -24,10 +24,11 @@ from underwriting_pipeline.case_record import (
 from underwriting_pipeline.credit_bureau import CreditBureauTimeoutError, CreditReport
 from underwriting_pipeline.llm_client import LLMClient, LLMConfigError, LLMResponseError, Usage
 from underwriting_pipeline.model_fallback import FALLBACK_MODEL_ENV_VAR, FallbackLLM
+from underwriting_pipeline.openai_client import OpenAIClient
 from underwriting_pipeline.orchestrator import build_default_llm, run_case
 from underwriting_pipeline.tracing import TraceWriter
 
-FALLBACK_MODEL = "claude-sonnet-4-6"
+FALLBACK_MODEL = "gpt-6-sol"
 TRACED_USAGE = Usage(tokens_in=100, tokens_out=20)
 
 RAW_APPLICATION = {
@@ -830,12 +831,12 @@ def test_build_default_llm_primary_uses_per_agent_models(monkeypatch):
     assert (type(llm.primary), llm.primary.model) == (LLMClient, None)
 
 
-def test_build_default_llm_fallback_uses_fallback_model(monkeypatch):
+def test_build_default_llm_fallback_is_openai_client_with_fallback_model(monkeypatch):
     monkeypatch.setenv(FALLBACK_MODEL_ENV_VAR, FALLBACK_MODEL)
 
     llm = build_default_llm()
 
-    assert llm.fallback.model == FALLBACK_MODEL
+    assert (type(llm.fallback), llm.fallback.model) == (OpenAIClient, FALLBACK_MODEL)
 
 
 def test_build_default_llm_fallback_model_env_missing_raises_config_error(monkeypatch):

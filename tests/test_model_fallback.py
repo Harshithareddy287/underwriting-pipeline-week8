@@ -197,11 +197,11 @@ def test_fallback_llm_fallback_receives_same_arguments_as_primary():
 
 
 def test_fallback_model_name_env_var_set_returns_deployment_name(monkeypatch):
-    monkeypatch.setenv(FALLBACK_ENV_VAR, "claude-sonnet-4-6")
+    monkeypatch.setenv(FALLBACK_ENV_VAR, "gpt-6-sol")
 
     model = fallback_model_name()
 
-    assert model == "claude-sonnet-4-6"
+    assert model == "gpt-6-sol"
 
 
 def test_fallback_model_name_env_var_missing_raises_config_error(monkeypatch):
@@ -216,8 +216,8 @@ def test_fallback_model_name_env_var_missing_raises_config_error(monkeypatch):
 
 def test_llm_client_model_given_sends_that_model_instead_of_agent_model(fake_foundry):
     # UNDERWRITING_MODEL_INTAKE is unset, so model_for_agent would raise if it were used.
-    client = LLMClient(model="claude-sonnet-4-6")
+    client = LLMClient(model="claude-sonnet-5")
 
     _complete(client)
 
-    assert fake_foundry.created[0]["model"] == "claude-sonnet-4-6"
+    assert fake_foundry.created[0]["model"] == "claude-sonnet-5"

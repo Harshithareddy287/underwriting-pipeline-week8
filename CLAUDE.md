@@ -19,8 +19,11 @@ Lab: multi-agent insurance underwriting pipeline (personal auto, mock data only)
   Model per agent from UNDERWRITING_MODEL_INTAKE, UNDERWRITING_MODEL_ENRICHMENT,
   UNDERWRITING_MODEL_RISK_SCORING, UNDERWRITING_MODEL_RECOMMENDATION. Values are Foundry
   DEPLOYMENT names: intake + enrichment = claude-sonnet-5; risk scoring + recommendation =
-  claude-opus-5-5-fast. Both share one endpoint and key. Fallback model from
-  UNDERWRITING_MODEL_FALLBACK (claude-sonnet-4-6, same endpoint and key), used by FallbackLLM.
+  claude-opus-5-5-fast. Both share one endpoint and key.
+- Fallback LLM (FallbackLLM): an OpenAI model on the same Azure Foundry resource, via the `openai`
+  SDK (OpenAIClient in openai_client.py, Responses API, reasoning effort "low", max_retries=0,
+  same timeout env var). Env: AZURE_OPENAI_BASE_URL, AZURE_OPENAI_API_KEY,
+  UNDERWRITING_MODEL_FALLBACK=gpt-6-sol (a deployment name).
 - Adapter pattern: agents depend only on interfaces (LLM protocol, DataSources, CreditBureau).
   LLMClient / FakeLLMClient, JSON data sources and MockCreditBureau are adapters.
 - Tests and CI use FakeLLMClient only. Never call the real API in tests or CI.
@@ -49,7 +52,7 @@ Lab: multi-agent insurance underwriting pipeline (personal auto, mock data only)
 - Modules: case_record.py, llm_client.py, data_sources.py, credit_bureau.py,
   agents/intake_agent.py, agents/enrichment_agent.py, agents/risk_scoring_agent.py,
   agents/recommendation_agent.py, orchestrator.py, tracing.py, logging_config.py,
-  failure_handling.py, model_fallback.py, cli.py
+  failure_handling.py, model_fallback.py, openai_client.py, cli.py
 - CLI (no scripts/): src/underwriting_pipeline/cli.py, installed as `underwriting`
   ([project.scripts]): `underwriting run <ids>|--all`, `underwriting trace <id> [--detail|--json]`;
   `underwriting analyze` comes in branch 9
@@ -87,3 +90,5 @@ Lab: multi-agent insurance underwriting pipeline (personal auto, mock data only)
 5 risk-scoring-agent | 6 recommendation-agent | 7 pipeline-tracing | 8 full-pipeline |
 9 cost-latency-analysis | 10 failure-handling
 Extra (after 5): model-fallback (FallbackLLM in model_fallback.py; retry/escalate stay in 10)
+Extra (after 8): openai-fallback (fallback model becomes gpt-6-sol via OpenAIClient in
+openai_client.py)
