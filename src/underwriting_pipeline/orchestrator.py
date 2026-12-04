@@ -29,6 +29,7 @@ from underwriting_pipeline.data_sources import DataSources
 from underwriting_pipeline.llm_client import LLM, LLMClient
 from underwriting_pipeline.model_fallback import FallbackLLM, fallback_model_name
 from underwriting_pipeline.openai_client import OpenAIClient
+from underwriting_pipeline.pricing import cost_usd, load_pricing
 from underwriting_pipeline.tracing import (
     TraceRecord,
     TraceStatus,
@@ -57,6 +58,7 @@ class _StepTracer:
     credit_bureau: TracingCreditBureau
     trace_writer: TraceWriter
     clock: Callable[[], float]
+    pricing: dict[str, Any]
 
     def run[Section: BaseModel](
         self,
@@ -123,23 +125,33 @@ class _StepTracer:
         *,
         llm: bool = True,
     ) -> None:
-        """Write one trace line; ``llm=False`` leaves out the model and tokens (no LLM call)."""
+        """Write one trace line; ``llm=False`` leaves out the model and tokens (no LLM call).
+
+        ``cost_usd`` comes from the line's model and tokens; an unknown model gives None and a
+        warning (the case goes on).
+        """
         error_message = str(error) if error is not None else None
+        model = self.llm.step_model if llm else None
+        tokens_in = self.llm.step_usage.tokens_in if llm else 0
+        tokens_out = self.llm.step_usage.tokens_out if llm else 0
+        cost = cost_usd(self.pricing, model, tokens_in, tokens_out)
+        if cost is None:
+            logger.warning("pricing_unknown_model", model=model, case_id=self.record.case_id)
         self.trace_writer.write(
             TraceRecord(
                 trace_id=self.record.trace_id,
                 case_id=self.record.case_id,
                 step=step,
                 agent=agent_name,
-                model=self.llm.step_model if llm else None,
+                model=model,
                 input_source=input_source,
                 input=step_input,
                 output=output,
                 timestamp=datetime.now(UTC),
                 duration_ms=duration_ms,
-                tokens_in=self.llm.step_usage.tokens_in if llm else 0,
-                tokens_out=self.llm.step_usage.tokens_out if llm else 0,
-                cost_usd=None,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                cost_usd=cost,
                 attempt=1,
                 status=status,
                 error=error_message,
@@ -169,13 +181,15 @@ def run_case(
     trace_writer: TraceWriter | None = None,
     clock: Callable[[], float] | None = None,
     credit_bureau: CreditBureau | None = None,
+    pricing: dict[str, Any] | None = None,
 ) -> CaseRecord:
     """Run one application through the four agents; trace each step, save and return the case.
 
     ``llm=None`` uses ``build_default_llm()``; ``sources=None`` lets enrichment use its default
     sources; ``credit_bureau=None`` uses ``MockCreditBureau()``; ``store=None`` saves to
     ``cases/``; ``trace_writer=None`` writes to ``traces/``; ``clock`` (seconds, default
-    ``time.perf_counter``) times each step and the credit check. The case ends COMPLETED, or
+    ``time.perf_counter``) times each step and the credit check; ``pricing=None`` loads
+    ``config/pricing.json`` for each line's ``cost_usd``. The case ends COMPLETED, or
     NEEDS_HUMAN_REVIEW with ``escalation_reason`` when intake reports missing fields (enrichment,
     credit check and risk scoring are then traced as skipped; recommendation returns REFER).
     Errors are traced and propagate.
@@ -194,6 +208,7 @@ def run_case(
         ),
         trace_writer=trace_writer if trace_writer is not None else TraceWriter("traces"),
         clock=clock,
+        pricing=pricing if pricing is not None else load_pricing(),
     )
     record = tracer.record
 

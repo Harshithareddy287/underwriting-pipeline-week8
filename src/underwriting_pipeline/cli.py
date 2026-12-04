@@ -4,6 +4,8 @@
   ``data/applications.json`` through the pipeline and prints a summary table.
 - ``underwriting trace APP-001``: prints a case's trace as a readable table, with ``--detail``
   (full input and output per step) or ``--json`` (the raw lines).
+- ``underwriting analyze APP-001 APP-002`` or ``underwriting analyze --all``: cost and latency
+  across cases (DESIGN.md §9).
 
 The logic lives in small functions (selection, rows, summaries) so it can be tested without a
 terminal; ``main`` only parses the arguments and calls them. Paths are relative to the current
@@ -17,6 +19,15 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from underwriting_pipeline.analysis import (
+    REAL_TIME_TARGET_MS,
+    applications_per_hour,
+    cases_over_target,
+    projected_cost_usd,
+    summarize_case,
+    summarize_overall,
+    summarize_steps,
+)
 from underwriting_pipeline.case_record import CaseRecord, CaseStore
 from underwriting_pipeline.logging_config import configure_logging
 from underwriting_pipeline.orchestrator import run_case
@@ -32,6 +43,13 @@ EXIT_USAGE_ERROR = 2
 
 SUMMARY_HEADERS = ["case", "status", "decision", "total_ms", "tokens"]
 TRACE_HEADERS = ["#", "step", "agent", "model", "status", "ms", "in", "out", "used"]
+CASE_ANALYSIS_HEADERS = [
+    "case", "status", "decision", "total_ms", "tokens_in", "tokens_out", "cost_usd",
+]  # fmt: skip
+STEP_ANALYSIS_HEADERS = [
+    "step", "avg_ms", "avg_in", "avg_out", "avg_cost_usd", "cost_%", "time_%",
+]  # fmt: skip
+PROJECTION_SIZES = (1_000, 100_000)
 
 Runner = Callable[..., CaseRecord]
 
@@ -249,6 +267,102 @@ def trace_command(
     return EXIT_OK
 
 
+# ---------- analyze ----------
+
+
+def _usd(value: float | None) -> str:
+    """A cost to 6 decimals, or "-" when it is unknown."""
+    return f"{value:.6f}" if value is not None else "-"
+
+
+def analysis_report(traces: list[list[dict[str, Any]]]) -> str:
+    """The cost and latency report for the given traces (one list of lines per case)."""
+    cases = [summarize_case(trace_lines) for trace_lines in traces]
+    steps = summarize_steps(traces)
+    overall = summarize_overall(cases)
+
+    case_rows = [
+        [
+            case.case_id,
+            case.status,
+            case.decision or "-",
+            f"{case.total_ms:.1f}",
+            str(case.tokens_in),
+            str(case.tokens_out),
+            _usd(case.cost_usd),
+        ]
+        for case in cases
+    ]
+    step_rows = [
+        [
+            step.step,
+            f"{step.average_ms:.1f}",
+            f"{step.average_tokens_in:.0f}",
+            f"{step.average_tokens_out:.0f}",
+            _usd(step.average_cost_usd),
+            f"{step.cost_share * 100:.1f}",
+            f"{step.time_share * 100:.1f}",
+        ]
+        for step in steps
+    ]
+    over_target = cases_over_target(cases)
+    lines = [
+        "Per case",
+        format_table(CASE_ANALYSIS_HEADERS, case_rows),
+        "",
+        "Per step (averages over the steps that ran; share of total cost and time)",
+        format_table(STEP_ANALYSIS_HEADERS, step_rows),
+        "",
+        f"Overall ({overall.case_count} cases)",
+        f"  latency ms: average {overall.average_ms:.1f}, min {overall.min_ms:.1f}, "
+        f"max {overall.max_ms:.1f}",
+        f"  cost USD:   average {_usd(overall.average_cost_usd)}, "
+        f"min {_usd(overall.min_cost_usd)}, max {_usd(overall.max_cost_usd)}",
+        "",
+        f"Real-time target {REAL_TIME_TARGET_MS:.0f} ms: "
+        + (f"over target: {', '.join(over_target)}" if over_target else "all cases within it"),
+    ]
+    if overall.average_cost_usd is not None:
+        lines.append("")
+        lines += [
+            f"Projected cost for {size:,} applications: "
+            f"${projected_cost_usd(overall.average_cost_usd, size):,.2f}"
+            for size in PROJECTION_SIZES
+        ]
+    if overall.average_ms > 0:
+        lines.append(
+            f"Sequential throughput: {applications_per_hour(overall.average_ms):,.0f} "
+            f"applications per hour (at {overall.average_ms:.1f} ms per case)"
+        )
+    return "\n".join(lines)
+
+
+def analyze_command(case_ids: Sequence[str], *, all_traces: bool, traces_directory: Path) -> int:
+    """Print the cost and latency report for the chosen cases; return the exit code.
+
+    ``all_traces`` means every ``*.jsonl`` file in ``traces_directory``. Any missing trace (or no
+    traces at all) prints a message and returns 1; no ids and no --all returns 2.
+    """
+    if not case_ids and not all_traces:
+        print("Give application ids or --all.", file=sys.stderr)
+        return EXIT_USAGE_ERROR
+    if all_traces:
+        case_ids = [path.stem for path in sorted(Path(traces_directory).glob("*.jsonl"))]
+        if not case_ids:
+            print(f"No traces in {traces_directory} (run `underwriting run`).", file=sys.stderr)
+            return EXIT_FAILED
+
+    trace_paths = [TraceWriter(traces_directory).path_for(case_id) for case_id in case_ids]
+    missing = [path for path in trace_paths if not path.exists()]
+    if missing:
+        for path in missing:
+            print(f"No trace: {path} does not exist.", file=sys.stderr)
+        return EXIT_FAILED
+
+    print(analysis_report([read_trace(traces_directory, case_id) for case_id in case_ids]))
+    return EXIT_OK
+
+
 # ---------- shared ----------
 
 
@@ -295,6 +409,19 @@ def build_parser() -> argparse.ArgumentParser:
     output_format.add_argument(
         "--json", action="store_true", help="print the raw trace lines (JSON Lines) only"
     )
+
+    analyze_parser = subcommands.add_parser(
+        "analyze",
+        help="cost and latency across cases",
+        description="Cost and latency from traces/<id>.jsonl: per case, per step, overall, the "
+        "cases over the 5 s real-time target, projected cost and sequential throughput.",
+    )
+    analyze_parser.add_argument(
+        "case_ids", nargs="*", metavar="APPLICATION_ID", help="application ids, e.g. APP-001"
+    )
+    analyze_parser.add_argument(
+        "--all", action="store_true", help="analyze every trace in the traces folder"
+    )
     return parser
 
 
@@ -316,6 +443,10 @@ def main(
             applications_path=applications_path,
             cases_directory=cases_directory,
             traces_directory=traces_directory,
+        )
+    if arguments.command == "analyze":
+        return analyze_command(
+            arguments.case_ids, all_traces=arguments.all, traces_directory=traces_directory
         )
     return trace_command(
         arguments.case_id,
