@@ -2,11 +2,12 @@
 
 Each agent returns its own section; the orchestrator writes it to the CaseRecord with
 ``write_section`` (ownership enforced) and is the only code that sets ``status`` and
-``escalation_reason``. Current steps: intake -> enrichment -> risk scoring (which calls the credit
-bureau). Routing: an applicant with missing fields is escalated to a person and the later steps
-are skipped. Every step writes one trace line
-(DESIGN.md §6): ``ok``, ``error`` (then the error propagates) or ``skipped``. Retry and
-escalation on errors come with failure handling (branch 10).
+``escalation_reason``. Steps: intake -> enrichment -> risk scoring (which calls the credit
+bureau) -> recommendation. Routing: an applicant with missing fields is escalated to a person,
+enrichment and risk scoring are skipped, and recommendation still runs (it returns REFER without
+the LLM); the case stays NEEDS_HUMAN_REVIEW. Every step writes one trace line (DESIGN.md §6):
+``ok``, ``error`` (then the error propagates) or ``skipped``. Retry and escalation on errors come
+with failure handling (branch 10).
 """
 
 import time
@@ -20,6 +21,7 @@ from pydantic import BaseModel
 
 from underwriting_pipeline.agents.enrichment_agent import enrichment_agent
 from underwriting_pipeline.agents.intake_agent import intake_agent
+from underwriting_pipeline.agents.recommendation_agent import recommendation_agent
 from underwriting_pipeline.agents.risk_scoring_agent import risk_scoring_agent
 from underwriting_pipeline.case_record import CaseRecord, CaseStatus, CaseStore
 from underwriting_pipeline.credit_bureau import CreditBureau, MockCreditBureau
@@ -152,6 +154,11 @@ class _StepTracer:
         )
 
 
+def _section_json(section: BaseModel | None) -> dict[str, Any] | None:
+    """A case section as JSON-ready data for a trace line, or None if it is not written."""
+    return section.model_dump(mode="json") if section is not None else None
+
+
 def run_case(
     raw_application: dict[str, Any],
     *,
@@ -162,14 +169,15 @@ def run_case(
     clock: Callable[[], float] | None = None,
     credit_bureau: CreditBureau | None = None,
 ) -> CaseRecord:
-    """Run one application through intake, enrichment and risk scoring; trace, save, return it.
+    """Run one application through the four agents; trace each step, save and return the case.
 
     ``llm=None`` uses ``build_default_llm()``; ``sources=None`` lets enrichment use its default
     sources; ``credit_bureau=None`` uses ``MockCreditBureau()``; ``store=None`` saves to
     ``cases/``; ``trace_writer=None`` writes to ``traces/``; ``clock`` (seconds, default
     ``time.perf_counter``) times each step and the credit check. The case ends COMPLETED, or
-    NEEDS_HUMAN_REVIEW with ``escalation_reason`` when intake reports missing fields (the later
-    steps are then traced as skipped). Errors are traced and propagate.
+    NEEDS_HUMAN_REVIEW with ``escalation_reason`` when intake reports missing fields (enrichment,
+    credit check and risk scoring are then traced as skipped; recommendation returns REFER).
+    Errors are traced and propagate.
     """
     store = store if store is not None else CaseStore()
     clock = clock if clock is not None else time.perf_counter
@@ -202,32 +210,48 @@ def run_case(
         tracer.skip("enrichment", "enrichment_agent", "case_record.applicant", reason)
         tracer.skip("credit_check", "credit_bureau", "credit_bureau_api", reason)
         tracer.skip("risk_scoring", "risk_scoring_agent", "case_record", reason)
-        store.save(record)
-        return record
+    else:
+        enrichment = tracer.run(
+            "enrichment",
+            "enrichment_agent",
+            "case_record.applicant",
+            applicant.model_dump(mode="json"),
+            lambda: enrichment_agent(applicant, llm=tracer.llm, sources=sources),
+        )
+        record.write_section("enrichment_agent", "enrichment", enrichment)
 
-    enrichment = tracer.run(
-        "enrichment",
-        "enrichment_agent",
-        "case_record.applicant",
-        applicant.model_dump(mode="json"),
-        lambda: enrichment_agent(applicant, llm=tracer.llm, sources=sources),
-    )
-    record.write_section("enrichment_agent", "enrichment", enrichment)
+        risk = tracer.run(
+            "risk_scoring",
+            "risk_scoring_agent",
+            "case_record",
+            {
+                "applicant": applicant.model_dump(mode="json"),
+                "enrichment": enrichment.model_dump(mode="json"),
+            },
+            lambda: risk_scoring_agent(
+                applicant, enrichment, llm=tracer.llm, credit_bureau=tracer.credit_bureau
+            ),
+        )
+        record.write_section("risk_scoring_agent", "risk", risk)
 
-    risk = tracer.run(
-        "risk_scoring",
-        "risk_scoring_agent",
+    status = record.status
+    decision = tracer.run(
+        "recommendation",
+        "recommendation_agent",
         "case_record",
         {
             "applicant": applicant.model_dump(mode="json"),
-            "enrichment": enrichment.model_dump(mode="json"),
+            "enrichment": _section_json(record.enrichment),
+            "risk": _section_json(record.risk),
+            "status": status.value,
         },
-        lambda: risk_scoring_agent(
-            applicant, enrichment, llm=tracer.llm, credit_bureau=tracer.credit_bureau
+        lambda: recommendation_agent(
+            applicant, record.enrichment, record.risk, status, llm=tracer.llm
         ),
     )
-    record.write_section("risk_scoring_agent", "risk", risk)
+    record.write_section("recommendation_agent", "decision", decision)
 
-    record.status = CaseStatus.COMPLETED
+    if record.status != CaseStatus.NEEDS_HUMAN_REVIEW:
+        record.status = CaseStatus.COMPLETED
     store.save(record)
     return record
