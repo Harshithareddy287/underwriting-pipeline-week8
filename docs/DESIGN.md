@@ -119,18 +119,18 @@ fields (step, agent, input, output, duration_ms, tokens_used, timestamp) plus: `
 **How trace data leaves the agents (adapter/decorator pattern).** Agents return only their
 section, so the orchestrator passes wrapped adapters through the existing `llm` and
 `credit_bureau` parameters:
-- **`TracingLLM`** wraps the LLM and writes no lines itself: it collects the model actually used
-  (the fallback deployment when `FallbackLLM` fell back) and the token usage of the calls made
-  during a step, and the orchestrator puts them on that step's line. Branch 10 adds one line per
-  retry attempt (with `attempt`), retrying temporary errors via `failure_handling` (§7).
-- **Retrying, tracing credit bureau wrapper:** its own `credit_check` step (input_source
-  `credit_bureau_api`), one line per attempt, so external API latency is visible.
-- **Orchestrator:** one line per agent step: input section(s), output section, duration_ms, status
-  (`ok` when the step returns; `error` with the message when it raises, before the error
-  propagates). A step the orchestrator does not run writes a line with status `skipped` and the
-  reason in `error`. In a missing-fields case the intake line is `ok` (intake succeeded; routing is
-  the orchestrator's decision) and enrichment is `skipped`; `escalated` is reserved for steps that
-  fail after retries (§7).
+- **`TracingLLM`** wraps the LLM and only traces (no retries): it collects the model actually
+  used (the fallback deployment when `FallbackLLM` fell back) and the token usage of the calls
+  made during a step attempt, and the orchestrator puts them on that attempt's line.
+- **`TracingCreditBureau`** only traces (no retries): it times the bureau call, and the
+  orchestrator writes it as its own `credit_check` line (input_source `credit_bureau_api`), so
+  external API latency is visible.
+- **Orchestrator:** retries each step (§7) and writes one line per step attempt: input
+  section(s), output section, duration_ms, `attempt`, status. Status is `ok` for a successful
+  attempt, `error` for a failed attempt that will be retried, and `escalated` for the final failed
+  attempt (retries exhausted, or a permanent error). A step the orchestrator does not run writes a
+  line with status `skipped` and the reason in `error`. In a missing-fields case the intake line is
+  `ok` (intake succeeded; routing is the orchestrator's decision) and enrichment is `skipped`.
 
 Agents stay unaware of tracing and retries; their signatures do not change, and unit tests pass
 `FakeLLMClient` directly. Logging uses structlog: readable locally, JSON when `CI=true` or
@@ -143,6 +143,7 @@ Agents stay unaware of tracing and retries; their signatures do not change, and 
   `data/applications.json` (an unknown id exits 2 and runs nothing), deleting each chosen case's old
   `traces/<id>.jsonl` and `cases/<id>.json` first. A case that raises is reported and the others
   still run (exit 1 at the end). Prints a summary: case, status, decision, total ms, total tokens.
+  `--simulate-failures` makes the mock credit bureau time out for APP-004 and APP-005 (§7 demo).
 - `underwriting trace APP-001`: prints a case's trace as a readable table (used for the Part 3
   screenshots): a header (case, trace_id, final status and decision when known), one row per step
   with totals, and an "Outputs" section summarising each step's output or skip/error reason.
@@ -153,29 +154,46 @@ Agents stay unaware of tracing and retries; their signatures do not change, and 
 ## 7. Failure handling (integration article, Use Case 5)
 - **Timeouts** on every external call (credit bureau ~3 s; LLM client timeout), so nothing blocks
   indefinitely.
-- **Retry:** `failure_handling.py` holds the retry function and the temporary vs permanent error
-  lists; the `TracingLLM` and credit bureau wrappers (§6) use it. Each external call gets up to
-  3 attempts, waiting 1 s then 2 s; the sleep can be injected, so unit tests never wait. Only
-  temporary errors are retried (timeouts, rate limits, invalid JSON); permanent errors
-  (authentication, configuration) are not retried.
+- **Retry:** `failure_handling.py` holds the retry function (`with_retry`) and the temporary vs
+  permanent error lists. Retry lives in the orchestrator: one `with_retry` per step (intake,
+  enrichment, risk scoring, recommendation); the tracing wrappers (§6) only trace. Each step gets
+  up to 3 attempts, waiting 1 s then 2 s; `run_case(sleep=...)` injects the sleep, so unit tests
+  never wait. Only temporary errors are retried (timeouts, rate limits, invalid JSON); permanent
+  errors (authentication, configuration) are not retried.
   - **Temporary:** timeouts, connection errors, rate limits and 5xx/overloaded errors from both
     SDKs (`anthropic` and `openai`); `LLMResponseError` (invalid or unparseable reply);
     `CreditBureauTimeoutError`; the built-in `TimeoutError`.
   - **Permanent:** everything else, e.g. `SourceRecordNotFoundError`, `ValueError`,
     `LLMConfigError`, authentication and bad-request errors. Raised at once, with no wait.
   - Worst case for an invalid reply: 3 attempts × (primary + fallback) = 6 model calls.
-- **Escalate:** after the final attempt (or a permanent error) the error propagates out of the
-  agent; the orchestrator catches it, sets `status = NEEDS_HUMAN_REVIEW` and `escalation_reason`,
-  and traces the step as `escalated`.
+  - **Trade-off:** a retried risk step calls the credit bureau again; with a real bureau, cache the
+    report per case so a retry does not pull credit twice (not built now).
+- **Trace lines per attempt:** each failed attempt is an `error` line with its `attempt` number;
+  the final failed attempt is `escalated` instead; a successful attempt is `ok` with its number.
+  When a risk-step attempt fails in the credit bureau, only a `credit_check` line is written for
+  that attempt (the risk LLM was not called, so there is no `risk_scoring` line).
+- **Escalate:** after the final attempt (or a permanent error) the orchestrator calls
+  `record.escalate("<step> failed after <n> attempt(s): <error>")`, where `<step>` is the step
+  that failed (`credit_check` for a bureau failure) and `<error>` is the last error's message.
+  `run_case` does not raise for a step failure; it returns the escalated record.
 - **Sections:** the failed step's section and all skipped sections stay None (APP-004: `risk = None`).
-- **Fall back:** the remaining LLM steps are skipped (traced `skipped`); recommendation returns
-  REFER without the LLM; status stays NEEDS_HUMAN_REVIEW.
+- **Fall back:** the remaining steps except recommendation are skipped (traced `skipped`, with the
+  escalation reason). Recommendation still runs and returns REFER without the LLM (the status is
+  NEEDS_HUMAN_REVIEW), even when earlier sections are None (intake failed → `applicant = None`).
+  The status stays NEEDS_HUMAN_REVIEW. If recommendation itself fails after retries, the case is
+  escalated and `decision` stays None.
 - **Missing data** is routed the same way (see §2 Routing): `escalation_reason = "missing fields:
   <list>"`, enrichment and risk scoring are skipped, and recommendation returns REFER without the LLM.
 - Result: no crash, no guessed score, no silent wrong answer. Every failure is traced and sent to
   a person.
-- **Part 5 demo:** APP-004 (credit bureau timeout on every attempt) shows retry → escalate →
-  REFER; APP-005 shows recovery on attempt 2.
+- **Part 5 demo:** `underwriting run APP-004 APP-005 --simulate-failures` uses
+  `MockCreditBureau(fail_times={"TX-D1000004": 1000, "TX-D1000005": 1})`. APP-004 times out on
+  every attempt: `credit_check` error 1, error 2, escalated 3 → risk scoring skipped → REFER,
+  NEEDS_HUMAN_REVIEW. APP-005 times out once and recovers on attempt 2 → APPROVE, COMPLETED.
+  `underwriting trace` shows the `attempt` column; `underwriting analyze` counts retries per case
+  (error and escalated lines). In the analysis a case is NEEDS_HUMAN_REVIEW if any line is
+  `skipped` or `escalated`, otherwise COMPLETED (an error followed by a successful retry is a
+  recovery).
 
 ## 8. Test applications
 Data files: `data/applications.json`, `data/mock_sources.json`, `data/mock_credit_bureau.json`

@@ -54,10 +54,26 @@ CASE_SKIPPED = [
     _line("APP-006", "risk_scoring", 0.0, 0, 0, 0.0, status="skipped"),
     _line("APP-006", "recommendation", 1.0, 0, 0, 0.0, output=_decision("REFER")),
 ]
-# APP-004: the risk step failed (an error line, then the run stopped).
-CASE_ERROR = [
+# APP-004: no recommendation line (a partial trace).
+CASE_NO_RECOMMENDATION = [
     _line("APP-004", "intake", 1000.0, 100, 20, 0.0004),
-    _line("APP-004", "risk_scoring", 3000.0, 0, 0, 0.0, status="error"),
+]
+# APP-005: the credit check timed out once, then the retry worked (a recovery).
+CASE_RECOVERED = [
+    _line("APP-005", "intake", 1000.0, 100, 20, 0.0004),
+    _line("APP-005", "credit_check", 3000.0, 0, 0, 0.0, status="error"),
+    _line("APP-005", "credit_check", 1.0, 0, 0, 0.0),
+    _line("APP-005", "risk_scoring", 2000.0, 200, 40, 0.0032),
+    _line("APP-005", "recommendation", 1000.0, 100, 50, 0.0028, output=_decision("APPROVE")),
+]
+# APP-004 with --simulate-failures: the credit check failed on every attempt and was escalated.
+CASE_ESCALATED = [
+    _line("APP-004", "intake", 1000.0, 100, 20, 0.0004),
+    _line("APP-004", "credit_check", 3000.0, 0, 0, 0.0, status="error"),
+    _line("APP-004", "credit_check", 3000.0, 0, 0, 0.0, status="error"),
+    _line("APP-004", "credit_check", 3000.0, 0, 0, 0.0, status="escalated"),
+    _line("APP-004", "risk_scoring", 0.0, 0, 0, 0.0, status="skipped"),
+    _line("APP-004", "recommendation", 1.0, 0, 0, 0.0, output=_decision("REFER")),
 ]
 # APP-009: one line with an unknown model (cost None).
 CASE_UNKNOWN_COST = [
@@ -73,6 +89,7 @@ CASE_A_FIELDS = [
     ("tokens_in", 400),
     ("tokens_out", 110),
     ("cost_usd", pytest.approx(0.0064)),
+    ("retries", 0),
 ]
 
 
@@ -100,14 +117,31 @@ def test_summarize_case_skipped_steps_status_needs_human_review():
     assert summary.status == "NEEDS_HUMAN_REVIEW"
 
 
-def test_summarize_case_error_line_status_error():
-    summary = summarize_case(CASE_ERROR)
+def test_summarize_case_error_then_successful_retry_status_completed():
+    summary = summarize_case(CASE_RECOVERED)
 
-    assert summary.status == "ERROR"
+    assert summary.status == "COMPLETED"
+
+
+def test_summarize_case_escalated_line_status_needs_human_review():
+    summary = summarize_case(CASE_ESCALATED)
+
+    assert summary.status == "NEEDS_HUMAN_REVIEW"
+
+
+@pytest.mark.parametrize(
+    "trace, expected",
+    [(CASE_A, 0), (CASE_RECOVERED, 1), (CASE_ESCALATED, 3)],
+    ids=["no_retries", "recovered_after_one", "escalated_after_three"],
+)
+def test_summarize_case_retries_counts_error_and_escalated_lines(trace, expected):
+    summary = summarize_case(trace)
+
+    assert summary.retries == expected
 
 
 def test_summarize_case_no_recommendation_line_decision_none():
-    summary = summarize_case(CASE_ERROR)
+    summary = summarize_case(CASE_NO_RECOMMENDATION)
 
     assert summary.decision is None
 

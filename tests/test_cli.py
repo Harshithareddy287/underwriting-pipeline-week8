@@ -16,6 +16,7 @@ from underwriting_pipeline.cli import (
     trace_header,
     trace_rows,
 )
+from underwriting_pipeline.credit_bureau import MockCreditBureau
 from underwriting_pipeline.tracing import TraceRecord, TraceWriter
 
 APPLICATIONS = [
@@ -25,6 +26,7 @@ APPLICATIONS = [
 ]
 TRACE_ID = "trace-1"
 FAILURE_MESSAGE = "credit bureau down"
+SIMULATED_FAIL_TIMES = {"TX-D1000004": 1000, "TX-D1000005": 1}
 
 APPLICANT_OUTPUT = {"full_name": "Jane Doe", "missing_fields": []}
 RISK_OUTPUT = {
@@ -111,16 +113,18 @@ def _completed_record(case_id="APP-001") -> CaseRecord:
 
 
 class _FakeRunner:
-    """Stands in for run_case: records each case id, writes two trace lines and the case file;
-    raises for the ids in ``fail_ids`` before writing anything."""
+    """Stands in for run_case: records each case id and credit bureau, writes two trace lines
+    and the case file; raises for the ids in ``fail_ids`` before writing anything."""
 
     def __init__(self, fail_ids=()) -> None:
         self.fail_ids = set(fail_ids)
         self.calls: list[str] = []
+        self.credit_bureaus: list = []
 
-    def __call__(self, raw_application, *, store, trace_writer) -> CaseRecord:
+    def __call__(self, raw_application, *, store, trace_writer, credit_bureau=None) -> CaseRecord:
         case_id = raw_application["application_id"]
         self.calls.append(case_id)
+        self.credit_bureaus.append(credit_bureau)
         if case_id in self.fail_ids:
             raise RuntimeError(FAILURE_MESSAGE)
         trace_writer.write(_trace_record(case_id, *FULL_TRACE_STEPS[0]))
@@ -310,8 +314,8 @@ def test_main_run_prints_summary_row_per_case(tmp_path, capsys):
 def test_trace_rows_step_row_has_every_column():
     rows = trace_rows(_full_trace_lines())
 
-    assert rows[0] == ["1", "intake", "intake_agent", "claude-sonnet-5", "ok", "250.0", "100",
-                       "20", "120"]  # fmt: skip
+    assert rows[0] == ["1", "intake", "intake_agent", "claude-sonnet-5", "ok", "1", "250.0",
+                       "100", "20", "120"]  # fmt: skip
 
 
 def test_trace_rows_no_model_shows_dash():
@@ -320,10 +324,19 @@ def test_trace_rows_no_model_shows_dash():
     assert rows[2][3] == "-"
 
 
+def test_trace_rows_attempt_column_shows_attempt_number():
+    lines = _full_trace_lines()
+    lines[2] = {**lines[2], "attempt": 2}
+
+    rows = trace_rows(lines)
+
+    assert rows[2][5] == "2"
+
+
 def test_trace_rows_last_row_is_totals():
     rows = trace_rows(_full_trace_lines())
 
-    assert rows[-1] == ["", "total", "", "", "", "1500.0", "400", "80", "480"]
+    assert rows[-1] == ["", "total", "", "", "", "", "1500.0", "400", "80", "480"]
 
 
 def test_trace_rows_one_row_per_step_plus_totals():
@@ -450,8 +463,8 @@ def _write_priced_trace(tmp_path, case_id):
         writer.write(_trace_record(case_id, *step).model_copy(update={"cost_usd": cost}))
 
 
-def _analysis_row(case_id) -> list[str]:
-    return [case_id, "COMPLETED", "APPROVE", "2500.0", "300", "70", "0.004000"]
+def _analysis_row(case_id, retries="0") -> list[str]:
+    return [case_id, "COMPLETED", "APPROVE", "2500.0", "300", "70", "0.004000", retries]
 
 
 def test_main_analyze_ids_exits_0(tmp_path):
@@ -509,3 +522,41 @@ def test_main_analyze_all_with_no_traces_exits_1(tmp_path):
     exit_code = _main(tmp_path, ["analyze", "--all"])
 
     assert exit_code == 1
+
+
+def test_main_analyze_shows_retries_per_case(tmp_path, capsys):
+    # A failed first attempt of the intake step, then the priced steps: 1 retry.
+    writer = TraceWriter(tmp_path / "traces")
+    failed = _trace_record("APP-005", "intake", "intake_agent", None, 0.0, 0, 0, None)
+    writer.write(failed.model_copy(update={"status": "error", "cost_usd": 0.0}))
+    _write_priced_trace(tmp_path, "APP-005")
+
+    _main(tmp_path, ["analyze", "APP-005"])
+
+    assert _analysis_row("APP-005", retries="1") in _split_lines(capsys.readouterr().out)
+
+
+# ---------- underwriting run --simulate-failures ----------
+
+
+def _simulated_bureau(tmp_path):
+    runner = _FakeRunner()
+    _main(tmp_path, ["run", "APP-001", "--simulate-failures"], runner)
+    return runner.credit_bureaus[0]
+
+
+def test_main_run_without_simulate_failures_uses_default_credit_bureau(tmp_path):
+    runner = _FakeRunner()
+
+    _main(tmp_path, ["run", "APP-001"], runner)
+
+    assert runner.credit_bureaus == [None]
+
+
+def test_main_run_simulate_failures_passes_mock_bureau_with_fail_times(tmp_path):
+    credit_bureau = _simulated_bureau(tmp_path)
+
+    assert (type(credit_bureau), credit_bureau.fail_times) == (
+        MockCreditBureau,
+        SIMULATED_FAIL_TIMES,
+    )

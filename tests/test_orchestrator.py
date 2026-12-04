@@ -2,7 +2,6 @@
 
 import copy
 import json
-from contextlib import suppress
 
 import pytest
 
@@ -22,7 +21,14 @@ from underwriting_pipeline.case_record import (
     VehicleRating,
 )
 from underwriting_pipeline.credit_bureau import CreditBureauTimeoutError, CreditReport
-from underwriting_pipeline.llm_client import LLMClient, LLMConfigError, LLMResponseError, Usage
+from underwriting_pipeline.data_sources import SourceRecordNotFoundError
+from underwriting_pipeline.llm_client import (
+    LLMClient,
+    LLMConfigError,
+    LLMResponseError,
+    Usage,
+    parse_json_response,
+)
 from underwriting_pipeline.model_fallback import FALLBACK_MODEL_ENV_VAR, FallbackLLM
 from underwriting_pipeline.openai_client import OpenAIClient
 from underwriting_pipeline.orchestrator import build_default_llm, run_case
@@ -142,11 +148,46 @@ class _ExplodingCreditBureau:
         raise AssertionError("the credit bureau must not be called for a case with missing fields")
 
 
+TIMEOUT_MESSAGE = f"Credit bureau timed out for '{LICENSE_NUMBER}'"
+UNKNOWN_LICENSE_MESSAGE = f"No credit report for license number '{LICENSE_NUMBER}'"
+
+
 class _TimingOutCreditBureau:
     """Credit bureau that always times out."""
 
     def get_credit_report(self, license_number):
         raise CreditBureauTimeoutError(f"Credit bureau timed out for '{license_number}'")
+
+
+class _FlakyCreditBureau:
+    """Times out for the first ``failures`` calls, then returns BUREAU_TIER."""
+
+    def __init__(self, failures: int) -> None:
+        self.failures = failures
+        self.calls = 0
+
+    def get_credit_report(self, license_number):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise CreditBureauTimeoutError(f"Credit bureau timed out for '{license_number}'")
+        return CreditReport(credit_tier=BUREAU_TIER)
+
+
+class _UnknownLicenseCreditBureau:
+    """Has no report for any license: a permanent error."""
+
+    def get_credit_report(self, license_number):
+        raise SourceRecordNotFoundError(f"No credit report for license number '{license_number}'")
+
+
+class _FakeSleep:
+    """Records each requested delay instead of waiting."""
+
+    def __init__(self) -> None:
+        self.delays: list[float] = []
+
+    def __call__(self, seconds: float) -> None:
+        self.delays.append(seconds)
 
 
 HAPPY_RESPONSES = {
@@ -255,15 +296,6 @@ def _failing_enrichment_llm(fake_llm):
     return fake_llm({"intake_agent": _normalized_applicant(), "enrichment_agent": "not json"})
 
 
-def _run_failing_traced_case(fake_llm, tmp_path) -> str:
-    """Run a case whose enrichment LLM reply is invalid; return the raised error's message."""
-    try:
-        _run_traced_case(tmp_path, _failing_enrichment_llm(fake_llm), _FakeDataSources())
-    except LLMResponseError as error:
-        return str(error)
-    raise AssertionError("run_case did not raise LLMResponseError")
-
-
 def _run_with_credit_bureau(
     tmp_path, llm, credit_bureau, sources=None, pricing=TEST_PRICING
 ) -> CaseRecord:
@@ -279,13 +311,46 @@ def _run_with_credit_bureau(
     )
 
 
-def _run_credit_timeout_case(llm, tmp_path) -> str:
-    """Run a case whose credit bureau times out; return the raised error's message."""
+def _run_with_retries(tmp_path, llm, credit_bureau, sleep, sources=None) -> CaseRecord:
+    return run_case(
+        RAW_APPLICATION,
+        llm=llm,
+        sources=sources if sources is not None else _FakeDataSources(),
+        store=CaseStore(tmp_path),
+        trace_writer=_trace_writer(tmp_path / "traces"),
+        clock=_FakeClock(),
+        credit_bureau=credit_bureau,
+        pricing=TEST_PRICING,
+        sleep=sleep,
+    )
+
+
+def _invalid_reply_message(response_model) -> str:
+    """The LLMResponseError message the agents get for the reply "not json"."""
     try:
-        _run_with_credit_bureau(tmp_path, llm, _TimingOutCreditBureau())
-    except CreditBureauTimeoutError as error:
+        parse_json_response("not json", response_model)
+    except LLMResponseError as error:
         return str(error)
-    raise AssertionError("run_case did not raise CreditBureauTimeoutError")
+    raise AssertionError("parse_json_response accepted 'not json'")
+
+
+def _step_attempts(tmp_path, step) -> list[tuple[str, int]]:
+    """(status, attempt) of each trace line for ``step``, in order."""
+    return [
+        (line["status"], line["attempt"]) for line in _trace_lines(tmp_path) if line["step"] == step
+    ]
+
+
+def _all_steps(tmp_path) -> list[tuple[str, str, int]]:
+    return [(line["step"], line["status"], line["attempt"]) for line in _trace_lines(tmp_path)]
+
+
+def _failing_intake_llm(fake_llm):
+    return fake_llm({"intake_agent": "not json"})
+
+
+def _failing_recommendation_llm(fake_llm):
+    return fake_llm({**HAPPY_RESPONSES, "recommendation_agent": "not json"})
 
 
 # ---------- run_case: happy path (all four agents) ----------
@@ -446,28 +511,6 @@ def test_run_case_escalated_case_saved_and_loads_back_equal(fake_llm, tmp_path):
     assert loaded == record
 
 
-# ---------- run_case: errors (retry / escalate come in branch 10) ----------
-
-
-def test_run_case_enrichment_llm_error_propagates(fake_llm, tmp_path):
-    llm = fake_llm(
-        {
-            "intake_agent": _normalized_applicant(),
-            "enrichment_agent": "not json",
-        }
-    )
-
-    with pytest.raises(LLMResponseError):
-        run_case(
-            RAW_APPLICATION,
-            llm=llm,
-            sources=_FakeDataSources(),
-            store=CaseStore(tmp_path),
-            credit_bureau=_FakeCreditBureau(),
-            pricing=TEST_PRICING,
-        )
-
-
 # ---------- run_case: tracing (one line per step) ----------
 
 
@@ -564,26 +607,6 @@ def test_run_case_traced_missing_fields_skipped_line_gives_reason(fake_llm, tmp_
     assert lines[1]["error"] == "missing fields: date_of_birth, vehicle_year"
 
 
-def test_run_case_traced_agent_error_writes_error_line(fake_llm, tmp_path):
-    _run_failing_traced_case(fake_llm, tmp_path)
-
-    statuses = [(line["step"], line["status"]) for line in _trace_lines(tmp_path)]
-    assert statuses == [("intake", "ok"), ("enrichment", "error")]
-
-
-def test_run_case_traced_agent_error_line_has_error_message(fake_llm, tmp_path):
-    message = _run_failing_traced_case(fake_llm, tmp_path)
-
-    assert _trace_lines(tmp_path)[1]["error"] == message
-
-
-def test_run_case_traced_agent_error_propagates(fake_llm, tmp_path):
-    llm = _failing_enrichment_llm(fake_llm)
-
-    with pytest.raises(LLMResponseError):
-        _run_traced_case(tmp_path, llm, _FakeDataSources())
-
-
 # ---------- run_case: risk scoring and credit check ----------
 
 
@@ -670,42 +693,6 @@ def test_run_case_traced_missing_fields_every_skipped_line_gives_reason(fake_llm
 
     skipped_errors = [line["error"] for line in lines[1:4]]
     assert skipped_errors == [MISSING_FIELDS_REASON] * 3
-
-
-# ---------- run_case: credit bureau timeout (retry / escalate come in branch 10) ----------
-
-
-def test_run_case_credit_bureau_timeout_propagates(fake_llm, tmp_path):
-    llm = _happy_llm(fake_llm)
-
-    with pytest.raises(CreditBureauTimeoutError):
-        _run_with_credit_bureau(tmp_path, llm, _TimingOutCreditBureau())
-
-
-def test_run_case_credit_bureau_timeout_does_not_call_risk_llm(fake_llm, tmp_path):
-    llm = _happy_llm(fake_llm)
-
-    _run_credit_timeout_case(llm, tmp_path)
-
-    assert [call.agent_name for call in llm.calls] == ["intake_agent", "enrichment_agent"]
-
-
-def test_run_case_traced_credit_bureau_timeout_writes_error_lines(fake_llm, tmp_path):
-    _run_credit_timeout_case(_happy_llm(fake_llm), tmp_path)
-
-    statuses = [(line["step"], line["status"]) for line in _trace_lines(tmp_path)]
-    assert statuses == [
-        ("intake", "ok"),
-        ("enrichment", "ok"),
-        ("credit_check", "error"),
-        ("risk_scoring", "error"),
-    ]
-
-
-def test_run_case_traced_credit_bureau_timeout_line_has_error_message(fake_llm, tmp_path):
-    message = _run_credit_timeout_case(_happy_llm(fake_llm), tmp_path)
-
-    assert _trace_lines(tmp_path)[2]["error"] == message
 
 
 # ---------- run_case: recommendation ----------
@@ -803,28 +790,287 @@ def test_run_case_traced_missing_fields_recommendation_line_has_no_llm_use(fake_
     )
 
 
-# ---------- run_case: recommendation LLM error (retry / escalate come in branch 10) ----------
+# ---------- run_case: attempts on the happy path ----------
 
 
-def _failing_recommendation_llm(fake_llm):
-    return fake_llm({**HAPPY_RESPONSES, "recommendation_agent": "not json"})
+def test_run_case_traced_success_every_line_is_attempt_1(fake_llm, tmp_path):
+    lines = _happy_trace_lines(fake_llm, tmp_path)
+
+    assert [line["attempt"] for line in lines] == [1, 1, 1, 1, 1]
 
 
-def test_run_case_recommendation_llm_error_propagates(fake_llm, tmp_path):
-    llm = _failing_recommendation_llm(fake_llm)
-
-    with pytest.raises(LLMResponseError):
-        _run_with_credit_bureau(tmp_path, llm, _FakeCreditBureau())
+# ---------- run_case: credit bureau times out once, then recovers ----------
 
 
-def test_run_case_traced_recommendation_llm_error_writes_error_line(fake_llm, tmp_path):
-    with suppress(LLMResponseError):
-        _run_with_credit_bureau(
-            tmp_path, _failing_recommendation_llm(fake_llm), _FakeCreditBureau()
-        )
+def test_run_case_bureau_times_out_once_credit_check_retried(fake_llm, tmp_path):
+    _run_with_retries(tmp_path, _happy_llm(fake_llm), _FlakyCreditBureau(1), _FakeSleep())
 
-    statuses = [(line["step"], line["status"]) for line in _trace_lines(tmp_path)]
-    assert statuses[-1] == ("recommendation", "error")
+    assert _step_attempts(tmp_path, "credit_check") == [("error", 1), ("ok", 2)]
+
+
+def test_run_case_bureau_times_out_once_risk_scoring_ok_on_attempt_2(fake_llm, tmp_path):
+    _run_with_retries(tmp_path, _happy_llm(fake_llm), _FlakyCreditBureau(1), _FakeSleep())
+
+    assert _step_attempts(tmp_path, "risk_scoring") == [("ok", 2)]
+
+
+def test_run_case_bureau_times_out_once_ends_completed(fake_llm, tmp_path):
+    record = _run_with_retries(tmp_path, _happy_llm(fake_llm), _FlakyCreditBureau(1), _FakeSleep())
+
+    assert record.status == CaseStatus.COMPLETED
+
+
+def test_run_case_bureau_times_out_once_risk_section_written(fake_llm, tmp_path):
+    record = _run_with_retries(tmp_path, _happy_llm(fake_llm), _FlakyCreditBureau(1), _FakeSleep())
+
+    assert record.risk == EXPECTED_RISK
+
+
+def test_run_case_bureau_times_out_once_waits_one_second(fake_llm, tmp_path):
+    sleep = _FakeSleep()
+
+    _run_with_retries(tmp_path, _happy_llm(fake_llm), _FlakyCreditBureau(1), sleep)
+
+    assert sleep.delays == [1.0]
+
+
+# ---------- run_case: credit bureau times out on every attempt ----------
+
+
+def _run_bureau_always_times_out(fake_llm, tmp_path, llm=None, sleep=None) -> CaseRecord:
+    return _run_with_retries(
+        tmp_path,
+        llm if llm is not None else _happy_llm(fake_llm),
+        _TimingOutCreditBureau(),
+        sleep if sleep is not None else _FakeSleep(),
+    )
+
+
+def test_run_case_bureau_always_times_out_credit_check_escalated_on_attempt_3(fake_llm, tmp_path):
+    _run_bureau_always_times_out(fake_llm, tmp_path)
+
+    attempts = _step_attempts(tmp_path, "credit_check")
+    assert attempts == [("error", 1), ("error", 2), ("escalated", 3)]
+
+
+def test_run_case_bureau_always_times_out_credit_check_lines_give_error(fake_llm, tmp_path):
+    _run_bureau_always_times_out(fake_llm, tmp_path)
+
+    errors = [line["error"] for line in _trace_lines(tmp_path)[2:5]]
+    assert errors == [TIMEOUT_MESSAGE] * 3
+
+
+def test_run_case_bureau_always_times_out_risk_scoring_skipped(fake_llm, tmp_path):
+    _run_bureau_always_times_out(fake_llm, tmp_path)
+
+    assert _step_attempts(tmp_path, "risk_scoring") == [("skipped", 1)]
+
+
+def test_run_case_bureau_always_times_out_risk_section_none(fake_llm, tmp_path):
+    record = _run_bureau_always_times_out(fake_llm, tmp_path)
+
+    assert record.risk is None
+
+
+def test_run_case_bureau_always_times_out_does_not_call_risk_llm(fake_llm, tmp_path):
+    llm = _happy_llm(fake_llm)
+
+    _run_bureau_always_times_out(fake_llm, tmp_path, llm=llm)
+
+    assert [call.agent_name for call in llm.calls] == ["intake_agent", "enrichment_agent"]
+
+
+def test_run_case_bureau_always_times_out_recommendation_ok_without_llm(fake_llm, tmp_path):
+    _run_bureau_always_times_out(fake_llm, tmp_path)
+
+    line = _trace_lines(tmp_path)[-1]
+    assert (line["step"], line["status"], line["model"], line["tokens_used"]) == (
+        "recommendation",
+        "ok",
+        None,
+        0,
+    )
+
+
+def test_run_case_bureau_always_times_out_decision_refer(fake_llm, tmp_path):
+    record = _run_bureau_always_times_out(fake_llm, tmp_path)
+
+    assert record.decision.decision == "REFER"
+
+
+def test_run_case_bureau_always_times_out_status_needs_human_review(fake_llm, tmp_path):
+    record = _run_bureau_always_times_out(fake_llm, tmp_path)
+
+    assert record.status == CaseStatus.NEEDS_HUMAN_REVIEW
+
+
+def test_run_case_bureau_always_times_out_reason_names_step_and_attempts(fake_llm, tmp_path):
+    record = _run_bureau_always_times_out(fake_llm, tmp_path)
+
+    assert record.escalation_reason == f"credit_check failed after 3 attempt(s): {TIMEOUT_MESSAGE}"
+
+
+def test_run_case_bureau_always_times_out_waits_one_then_two_seconds(fake_llm, tmp_path):
+    sleep = _FakeSleep()
+
+    _run_bureau_always_times_out(fake_llm, tmp_path, sleep=sleep)
+
+    assert sleep.delays == [1.0, 2.0]
+
+
+# ---------- run_case: permanent error (unknown license) ----------
+
+
+def _run_unknown_license(fake_llm, tmp_path, sleep=None) -> CaseRecord:
+    return _run_with_retries(
+        tmp_path,
+        _happy_llm(fake_llm),
+        _UnknownLicenseCreditBureau(),
+        sleep if sleep is not None else _FakeSleep(),
+    )
+
+
+def test_run_case_permanent_error_one_escalated_credit_check_line(fake_llm, tmp_path):
+    _run_unknown_license(fake_llm, tmp_path)
+
+    assert _step_attempts(tmp_path, "credit_check") == [("escalated", 1)]
+
+
+def test_run_case_permanent_error_does_not_wait(fake_llm, tmp_path):
+    sleep = _FakeSleep()
+
+    _run_unknown_license(fake_llm, tmp_path, sleep=sleep)
+
+    assert sleep.delays == []
+
+
+def test_run_case_permanent_error_reason_names_one_attempt(fake_llm, tmp_path):
+    record = _run_unknown_license(fake_llm, tmp_path)
+
+    expected = f"credit_check failed after 1 attempt(s): {UNKNOWN_LICENSE_MESSAGE}"
+    assert record.escalation_reason == expected
+
+
+def test_run_case_permanent_error_escalated_with_refer(fake_llm, tmp_path):
+    record = _run_unknown_license(fake_llm, tmp_path)
+
+    assert (record.status, record.decision.decision) == (CaseStatus.NEEDS_HUMAN_REVIEW, "REFER")
+
+
+# ---------- run_case: an LLM step fails on every attempt (enrichment) ----------
+
+
+def _run_enrichment_always_fails(fake_llm, tmp_path) -> CaseRecord:
+    return _run_with_retries(
+        tmp_path, _failing_enrichment_llm(fake_llm), _ExplodingCreditBureau(), _FakeSleep()
+    )
+
+
+def test_run_case_enrichment_always_fails_escalates_and_skips_later_steps(fake_llm, tmp_path):
+    _run_enrichment_always_fails(fake_llm, tmp_path)
+
+    assert _all_steps(tmp_path) == [
+        ("intake", "ok", 1),
+        ("enrichment", "error", 1),
+        ("enrichment", "error", 2),
+        ("enrichment", "escalated", 3),
+        ("credit_check", "skipped", 1),
+        ("risk_scoring", "skipped", 1),
+        ("recommendation", "ok", 1),
+    ]
+
+
+def test_run_case_enrichment_always_fails_escalated_line_has_error_message(fake_llm, tmp_path):
+    _run_enrichment_always_fails(fake_llm, tmp_path)
+
+    assert _trace_lines(tmp_path)[3]["error"] == _invalid_reply_message(RiskFlags)
+
+
+def test_run_case_enrichment_always_fails_skipped_lines_give_escalation_reason(fake_llm, tmp_path):
+    record = _run_enrichment_always_fails(fake_llm, tmp_path)
+
+    skipped = [line["error"] for line in _trace_lines(tmp_path)[4:6]]
+    assert skipped == [record.escalation_reason] * 2
+
+
+def test_run_case_enrichment_always_fails_reason_names_step_and_attempts(fake_llm, tmp_path):
+    record = _run_enrichment_always_fails(fake_llm, tmp_path)
+
+    expected = f"enrichment failed after 3 attempt(s): {_invalid_reply_message(RiskFlags)}"
+    assert record.escalation_reason == expected
+
+
+def test_run_case_enrichment_always_fails_returns_escalated_record(fake_llm, tmp_path):
+    record = _run_enrichment_always_fails(fake_llm, tmp_path)
+
+    assert (record.status, record.enrichment) == (CaseStatus.NEEDS_HUMAN_REVIEW, None)
+
+
+# ---------- run_case: intake fails on every attempt ----------
+
+
+def _run_intake_always_fails(fake_llm, tmp_path) -> CaseRecord:
+    return _run_with_retries(
+        tmp_path,
+        _failing_intake_llm(fake_llm),
+        _ExplodingCreditBureau(),
+        _FakeSleep(),
+        sources=_ExplodingDataSources(),
+    )
+
+
+def test_run_case_intake_always_fails_applicant_none(fake_llm, tmp_path):
+    record = _run_intake_always_fails(fake_llm, tmp_path)
+
+    assert record.applicant is None
+
+
+def test_run_case_intake_always_fails_skips_later_steps_recommendation_ok(fake_llm, tmp_path):
+    _run_intake_always_fails(fake_llm, tmp_path)
+
+    assert _all_steps(tmp_path) == [
+        ("intake", "error", 1),
+        ("intake", "error", 2),
+        ("intake", "escalated", 3),
+        ("enrichment", "skipped", 1),
+        ("credit_check", "skipped", 1),
+        ("risk_scoring", "skipped", 1),
+        ("recommendation", "ok", 1),
+    ]
+
+
+def test_run_case_intake_always_fails_decision_refer(fake_llm, tmp_path):
+    record = _run_intake_always_fails(fake_llm, tmp_path)
+
+    assert record.decision.decision == "REFER"
+
+
+# ---------- run_case: recommendation fails on every attempt ----------
+
+
+def _run_recommendation_always_fails(fake_llm, tmp_path) -> CaseRecord:
+    return _run_with_retries(
+        tmp_path, _failing_recommendation_llm(fake_llm), _FakeCreditBureau(), _FakeSleep()
+    )
+
+
+def test_run_case_recommendation_always_fails_escalated_on_attempt_3(fake_llm, tmp_path):
+    _run_recommendation_always_fails(fake_llm, tmp_path)
+
+    attempts = _step_attempts(tmp_path, "recommendation")
+    assert attempts == [("error", 1), ("error", 2), ("escalated", 3)]
+
+
+def test_run_case_recommendation_always_fails_decision_none(fake_llm, tmp_path):
+    record = _run_recommendation_always_fails(fake_llm, tmp_path)
+
+    assert record.decision is None
+
+
+def test_run_case_recommendation_always_fails_status_needs_human_review(fake_llm, tmp_path):
+    record = _run_recommendation_always_fails(fake_llm, tmp_path)
+
+    assert record.status == CaseStatus.NEEDS_HUMAN_REVIEW
 
 
 # ---------- run_case: cost per trace line ----------
