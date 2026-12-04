@@ -30,6 +30,10 @@ from underwriting_pipeline.tracing import TraceWriter
 
 FALLBACK_MODEL = "gpt-6-sol"
 TRACED_USAGE = Usage(tokens_in=100, tokens_out=20)
+# FakeLLMClient reports "fake-model": 100 x $1 / 1M + 20 x $2 / 1M = $0.00014 per LLM step.
+TEST_PRICING = {"models": {"fake-model": {"input": 1.0, "output": 2.0}}}
+LLM_STEP_COST = 0.00014
+NO_PRICES = {"models": {}}
 
 RAW_APPLICATION = {
     "application_id": "APP-001",
@@ -168,6 +172,7 @@ def _run_happy_case(fake_llm, tmp_path) -> CaseRecord:
         sources=_FakeDataSources(),
         store=CaseStore(tmp_path),
         credit_bureau=_FakeCreditBureau(),
+        pricing=TEST_PRICING,
     )
 
 
@@ -178,6 +183,7 @@ def _run_missing_fields_case(fake_llm, tmp_path) -> CaseRecord:
         sources=_ExplodingDataSources(),
         store=CaseStore(tmp_path),
         credit_bureau=_ExplodingCreditBureau(),
+        pricing=TEST_PRICING,
     )
 
 
@@ -225,6 +231,7 @@ def _run_traced_case(tmp_path, llm, sources) -> CaseRecord:
         trace_writer=_trace_writer(tmp_path / "traces"),
         clock=_FakeClock(),
         credit_bureau=_FakeCreditBureau(),
+        pricing=TEST_PRICING,
     )
 
 
@@ -257,7 +264,9 @@ def _run_failing_traced_case(fake_llm, tmp_path) -> str:
     raise AssertionError("run_case did not raise LLMResponseError")
 
 
-def _run_with_credit_bureau(tmp_path, llm, credit_bureau, sources=None) -> CaseRecord:
+def _run_with_credit_bureau(
+    tmp_path, llm, credit_bureau, sources=None, pricing=TEST_PRICING
+) -> CaseRecord:
     return run_case(
         RAW_APPLICATION,
         llm=llm,
@@ -266,6 +275,7 @@ def _run_with_credit_bureau(tmp_path, llm, credit_bureau, sources=None) -> CaseR
         trace_writer=_trace_writer(tmp_path / "traces"),
         clock=_FakeClock(),
         credit_bureau=credit_bureau,
+        pricing=pricing,
     )
 
 
@@ -314,6 +324,7 @@ def test_run_case_raw_application_not_mutated(fake_llm, tmp_path):
         sources=_FakeDataSources(),
         store=CaseStore(tmp_path),
         credit_bureau=_FakeCreditBureau(),
+        pricing=TEST_PRICING,
     )
 
     assert raw_application == RAW_APPLICATION
@@ -353,6 +364,7 @@ def test_run_case_agents_run_in_pipeline_order(fake_llm, tmp_path):
         sources=_FakeDataSources(),
         store=CaseStore(tmp_path),
         credit_bureau=_FakeCreditBureau(),
+        pricing=TEST_PRICING,
     )
 
     agent_names = [call.agent_name for call in llm.calls]
@@ -373,6 +385,7 @@ def test_run_case_enrichment_receives_applicant_from_intake(fake_llm, tmp_path):
         sources=sources,
         store=CaseStore(tmp_path),
         credit_bureau=_FakeCreditBureau(),
+        pricing=TEST_PRICING,
     )
 
     assert sources.vehicle_lookups == [(2019, "Honda", "Civic")]
@@ -402,6 +415,7 @@ def test_run_case_missing_fields_skips_enrichment(fake_llm, tmp_path):
         sources=_ExplodingDataSources(),
         store=CaseStore(tmp_path),
         credit_bureau=_ExplodingCreditBureau(),
+        pricing=TEST_PRICING,
     )
 
     assert [call.agent_name for call in llm.calls] == ["intake_agent"]
@@ -450,6 +464,7 @@ def test_run_case_enrichment_llm_error_propagates(fake_llm, tmp_path):
             sources=_FakeDataSources(),
             store=CaseStore(tmp_path),
             credit_bureau=_FakeCreditBureau(),
+            pricing=TEST_PRICING,
         )
 
 
@@ -810,6 +825,41 @@ def test_run_case_traced_recommendation_llm_error_writes_error_line(fake_llm, tm
 
     statuses = [(line["step"], line["status"]) for line in _trace_lines(tmp_path)]
     assert statuses[-1] == ("recommendation", "error")
+
+
+# ---------- run_case: cost per trace line ----------
+
+
+def test_run_case_traced_lines_carry_cost_usd(fake_llm, tmp_path):
+    lines = _happy_trace_lines(fake_llm, tmp_path)
+
+    costs = [line["cost_usd"] for line in lines]
+    assert costs == pytest.approx([LLM_STEP_COST, LLM_STEP_COST, 0.0, LLM_STEP_COST, LLM_STEP_COST])
+
+
+def test_run_case_traced_unknown_model_cost_usd_none(fake_llm, tmp_path):
+    llm = fake_llm(HAPPY_RESPONSES, usage=TRACED_USAGE)
+
+    _run_with_credit_bureau(tmp_path, llm, _FakeCreditBureau(), pricing=NO_PRICES)
+
+    assert [line["cost_usd"] for line in _trace_lines(tmp_path)] == [None, None, 0.0, None, None]
+
+
+def test_run_case_unknown_model_price_case_still_completes(fake_llm, tmp_path):
+    llm = fake_llm(HAPPY_RESPONSES, usage=TRACED_USAGE)
+
+    record = _run_with_credit_bureau(tmp_path, llm, _FakeCreditBureau(), pricing=NO_PRICES)
+
+    assert record.status == CaseStatus.COMPLETED
+
+
+def test_run_case_unknown_model_price_logs_warning(fake_llm, tmp_path, capsys):
+    llm = fake_llm(HAPPY_RESPONSES, usage=TRACED_USAGE)
+
+    _run_with_credit_bureau(tmp_path, llm, _FakeCreditBureau(), pricing=NO_PRICES)
+
+    captured = capsys.readouterr()
+    assert "pricing_unknown_model" in captured.out + captured.err
 
 
 # ---------- build_default_llm ----------
