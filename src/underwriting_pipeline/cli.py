@@ -1,0 +1,326 @@
+"""The `underwriting` command line (DESIGN.md §6).
+
+- ``underwriting run APP-001 APP-002`` or ``underwriting run --all``: runs applications from
+  ``data/applications.json`` through the pipeline and prints a summary table.
+- ``underwriting trace APP-001``: prints a case's trace as a readable table, with ``--detail``
+  (full input and output per step) or ``--json`` (the raw lines).
+
+The logic lives in small functions (selection, rows, summaries) so it can be tested without a
+terminal; ``main`` only parses the arguments and calls them. Paths are relative to the current
+folder (the repo root).
+"""
+
+import argparse
+import json
+import sys
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+from underwriting_pipeline.case_record import CaseRecord, CaseStore
+from underwriting_pipeline.logging_config import configure_logging
+from underwriting_pipeline.orchestrator import run_case
+from underwriting_pipeline.tracing import TraceWriter
+
+DEFAULT_APPLICATIONS_PATH = Path("data/applications.json")
+DEFAULT_CASES_DIRECTORY = Path("cases")
+DEFAULT_TRACES_DIRECTORY = Path("traces")
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_USAGE_ERROR = 2
+
+SUMMARY_HEADERS = ["case", "status", "decision", "total_ms", "tokens"]
+TRACE_HEADERS = ["#", "step", "agent", "model", "status", "ms", "in", "out", "used"]
+
+Runner = Callable[..., CaseRecord]
+
+
+class UnknownApplicationError(ValueError):
+    """An application id that is not in the applications file."""
+
+
+# ---------- run ----------
+
+
+def load_applications(path: Path) -> list[dict[str, Any]]:
+    """Read the applications file (a JSON list of raw applications)."""
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def select_applications(
+    applications: list[dict[str, Any]], case_ids: Sequence[str], all_applications: bool = False
+) -> list[dict[str, Any]]:
+    """The applications to run: all of them in file order, or ``case_ids`` in the given order.
+
+    Raises UnknownApplicationError naming every id that is not in ``applications``.
+    """
+    if all_applications:
+        return list(applications)
+    by_id = {application["application_id"]: application for application in applications}
+    unknown = [case_id for case_id in case_ids if case_id not in by_id]
+    if unknown:
+        raise UnknownApplicationError(
+            f"Unknown application id: {', '.join(unknown)} (known: {', '.join(by_id)})"
+        )
+    return [by_id[case_id] for case_id in case_ids]
+
+
+def clear_case_files(
+    case_ids: Sequence[str], cases_directory: Path, traces_directory: Path
+) -> None:
+    """Delete the old case file and trace file of each case, so a run starts clean."""
+    for case_id in case_ids:
+        CaseStore(cases_directory).path_for(case_id).unlink(missing_ok=True)
+        TraceWriter(traces_directory).path_for(case_id).unlink(missing_ok=True)
+
+
+def summary_row(record: CaseRecord, trace_lines: list[dict[str, Any]]) -> list[str]:
+    """Summary columns for one case: case, status, decision ("-" if none), total ms, tokens."""
+    total_ms = sum(line["duration_ms"] for line in trace_lines)
+    total_tokens = sum(line["tokens_used"] for line in trace_lines)
+    decision = record.decision.decision if record.decision is not None else "-"
+    return [record.case_id, record.status.value, decision, f"{total_ms:.1f}", str(total_tokens)]
+
+
+def run_command(
+    case_ids: Sequence[str],
+    *,
+    all_applications: bool,
+    runner: Runner,
+    applications_path: Path,
+    cases_directory: Path,
+    traces_directory: Path,
+) -> int:
+    """Run the chosen applications, print a summary, and return the exit code.
+
+    An unknown id (or no ids and no --all) runs nothing and returns 2. A case that raises is
+    reported on stderr and the others still run; the exit code is then 1.
+    """
+    if not case_ids and not all_applications:
+        print("Give application ids or --all.", file=sys.stderr)
+        return EXIT_USAGE_ERROR
+    try:
+        selected = select_applications(
+            load_applications(applications_path), case_ids, all_applications
+        )
+    except UnknownApplicationError as error:
+        print(error, file=sys.stderr)
+        return EXIT_USAGE_ERROR
+
+    selected_ids = [application["application_id"] for application in selected]
+    clear_case_files(selected_ids, cases_directory, traces_directory)
+    configure_logging()
+    store = CaseStore(cases_directory)
+    trace_writer = TraceWriter(traces_directory)
+
+    rows: list[list[str]] = []
+    exit_code = EXIT_OK
+    for application in selected:
+        case_id = application["application_id"]
+        try:
+            record = runner(application, store=store, trace_writer=trace_writer)
+        except Exception as error:
+            print(f"{case_id} failed: {error}", file=sys.stderr)
+            exit_code = EXIT_FAILED
+            continue
+        rows.append(summary_row(record, read_trace(traces_directory, case_id)))
+
+    print(format_table(SUMMARY_HEADERS, rows))
+    return exit_code
+
+
+# ---------- trace ----------
+
+
+def read_trace(traces_directory: Path, case_id: str) -> list[dict[str, Any]]:
+    """The case's trace lines, parsed. Raises FileNotFoundError if there is no trace file."""
+    text = TraceWriter(traces_directory).path_for(case_id).read_text(encoding="utf-8")
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def load_case(cases_directory: Path, case_id: str) -> CaseRecord | None:
+    """The saved case record, or None if the case was never saved."""
+    store = CaseStore(cases_directory)
+    if not store.path_for(case_id).exists():
+        return None
+    return store.load(case_id)
+
+
+def trace_header(trace_lines: list[dict[str, Any]], record: CaseRecord | None) -> str:
+    """One line: case and trace_id, plus the final status and decision when the case is known."""
+    first_line = trace_lines[0]
+    parts = [f"Case {first_line['case_id']}", f"trace_id {first_line['trace_id']}"]
+    if record is not None:
+        parts.append(f"status {record.status.value}")
+        if record.decision is not None:
+            parts.append(f"decision {record.decision.decision}")
+    return " | ".join(parts)
+
+
+def trace_rows(trace_lines: list[dict[str, Any]]) -> list[list[str]]:
+    """One row per step (model "-" when no LLM was used), then a totals row."""
+    rows = [
+        [
+            str(index),
+            line["step"],
+            line["agent"],
+            line["model"] or "-",
+            line["status"],
+            f"{line['duration_ms']:.1f}",
+            str(line["tokens_in"]),
+            str(line["tokens_out"]),
+            str(line["tokens_used"]),
+        ]
+        for index, line in enumerate(trace_lines, start=1)
+    ]
+    totals = [
+        "",
+        "total",
+        "",
+        "",
+        "",
+        f"{sum(line['duration_ms'] for line in trace_lines):.1f}",
+        str(sum(line["tokens_in"] for line in trace_lines)),
+        str(sum(line["tokens_out"] for line in trace_lines)),
+        str(sum(line["tokens_used"] for line in trace_lines)),
+    ]
+    return [*rows, totals]
+
+
+def output_summary(line: dict[str, Any]) -> str:
+    """A short summary of one step's output, or its skip/error reason."""
+    if line["status"] != "ok":
+        return f"{line['status']}: {line.get('error')}"
+    output = line["output"]
+    match line["step"]:
+        case "intake":
+            missing_fields = ", ".join(output.get("missing_fields") or []) or "none"
+            return f"{output.get('full_name') or '-'}; missing fields: {missing_fields}"
+        case "enrichment":
+            return f"risk flags: {', '.join(output.get('risk_flags') or []) or 'none'}"
+        case "credit_check":
+            return f"credit tier: {output}"
+        case "risk_scoring":
+            return f"risk score {output['risk_score']}, confidence {output['confidence']}"
+        case "recommendation":
+            return f"{output['decision']}: {output['rationale']}"
+        case _:
+            return json.dumps(output)
+
+
+def trace_command(
+    case_id: str,
+    *,
+    detail: bool,
+    as_json: bool,
+    cases_directory: Path,
+    traces_directory: Path,
+) -> int:
+    """Print a case's trace (table, outputs, optional detail) or raw lines; return exit code."""
+    trace_path = TraceWriter(traces_directory).path_for(case_id)
+    if not trace_path.exists():
+        print(
+            f"No trace for {case_id}: {trace_path} does not exist "
+            f"(run `underwriting run {case_id}` first).",
+            file=sys.stderr,
+        )
+        return EXIT_FAILED
+
+    if as_json:
+        print(trace_path.read_text(encoding="utf-8"), end="")
+        return EXIT_OK
+
+    trace_lines = read_trace(traces_directory, case_id)
+    print(trace_header(trace_lines, load_case(cases_directory, case_id)))
+    print()
+    print(format_table(TRACE_HEADERS, trace_rows(trace_lines)))
+    print()
+    print("Outputs")
+    for line in trace_lines:
+        print(f"  {line['step']}: {output_summary(line)}")
+    if detail:
+        for index, line in enumerate(trace_lines, start=1):
+            print()
+            print(f"[{index}] {line['step']} input ({line['input_source']}):")
+            print(json.dumps(line["input"], indent=2))
+            print(f"[{index}] {line['step']} output:")
+            print(json.dumps(line["output"], indent=2))
+    return EXIT_OK
+
+
+# ---------- shared ----------
+
+
+def format_table(headers: list[str], rows: list[list[str]]) -> str:
+    """Rows as left-aligned columns separated by two spaces, under a header and a rule."""
+    widths = [max(len(cell) for cell in column) for column in zip(headers, *rows, strict=True)]
+    lines = [headers, ["-" * width for width in widths], *rows]
+    return "\n".join(
+        "  ".join(cell.ljust(width) for cell, width in zip(line, widths, strict=True)).rstrip()
+        for line in lines
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """The argument parser for `underwriting` and its subcommands."""
+    parser = argparse.ArgumentParser(
+        prog="underwriting",
+        description="Personal auto underwriting pipeline (mock data): run cases and read traces.",
+    )
+    subcommands = parser.add_subparsers(dest="command", required=True, metavar="command")
+
+    run_parser = subcommands.add_parser(
+        "run",
+        help="run applications through the pipeline",
+        description="Run applications from data/applications.json through the four agents. "
+        "Old cases/<id>.json and traces/<id>.jsonl of the chosen cases are deleted first.",
+    )
+    run_parser.add_argument(
+        "case_ids", nargs="*", metavar="APPLICATION_ID", help="application ids, e.g. APP-001"
+    )
+    run_parser.add_argument("--all", action="store_true", help="run every application in the file")
+
+    trace_parser = subcommands.add_parser(
+        "trace",
+        help="show a case's trace",
+        description="Show traces/<id>.jsonl as a table with totals and a summary of each "
+        "step's output.",
+    )
+    trace_parser.add_argument("case_id", metavar="APPLICATION_ID", help="e.g. APP-001")
+    output_format = trace_parser.add_mutually_exclusive_group()
+    output_format.add_argument(
+        "--detail", action="store_true", help="also print each step's full input and output"
+    )
+    output_format.add_argument(
+        "--json", action="store_true", help="print the raw trace lines (JSON Lines) only"
+    )
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    runner: Runner = run_case,
+    applications_path: Path = DEFAULT_APPLICATIONS_PATH,
+    cases_directory: Path = DEFAULT_CASES_DIRECTORY,
+    traces_directory: Path = DEFAULT_TRACES_DIRECTORY,
+) -> int:
+    """Entry point of `underwriting`: parse the arguments and run the subcommand."""
+    arguments = build_parser().parse_args(argv)
+    if arguments.command == "run":
+        return run_command(
+            arguments.case_ids,
+            all_applications=arguments.all,
+            runner=runner,
+            applications_path=applications_path,
+            cases_directory=cases_directory,
+            traces_directory=traces_directory,
+        )
+    return trace_command(
+        arguments.case_id,
+        detail=arguments.detail,
+        as_json=arguments.json,
+        cases_directory=cases_directory,
+        traces_directory=traces_directory,
+    )

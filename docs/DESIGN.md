@@ -126,8 +126,18 @@ Agents stay unaware of tracing and retries; their signatures do not change, and 
 `FakeLLMClient` directly. Logging uses structlog: readable locally, JSON when `CI=true` or
 `LOG_FORMAT=json`.
 
-`scripts/show_trace.py` prints a case's trace as a readable table (used for the Part 3
-screenshots).
+`duration_ms` is rounded to 1 decimal place.
+
+**CLI** (`src/underwriting_pipeline/cli.py`, installed as `underwriting` via `[project.scripts]`):
+- `underwriting run APP-001 APP-002` or `underwriting run --all`: runs the chosen applications from
+  `data/applications.json` (an unknown id exits 2 and runs nothing), deleting each chosen case's old
+  `traces/<id>.jsonl` and `cases/<id>.json` first. A case that raises is reported and the others
+  still run (exit 1 at the end). Prints a summary: case, status, decision, total ms, total tokens.
+- `underwriting trace APP-001`: prints a case's trace as a readable table (used for the Part 3
+  screenshots): a header (case, trace_id, final status and decision when known), one row per step
+  with totals, and an "Outputs" section summarising each step's output or skip/error reason.
+  `--detail` adds each step's full input and output; `--json` prints the raw lines.
+- `underwriting analyze` (cost and latency, §9) comes in branch 9.
 
 ## 7. Failure handling (integration article, Use Case 5)
 - **Timeouts** on every external call (credit bureau ~3 s; LLM client timeout), so nothing blocks
