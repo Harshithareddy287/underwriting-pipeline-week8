@@ -155,8 +155,15 @@ Agents stay unaware of tracing and retries; their signatures do not change, and 
   indefinitely.
 - **Retry:** `failure_handling.py` holds the retry function and the temporary vs permanent error
   lists; the `TracingLLM` and credit bureau wrappers (§6) use it. Each external call gets up to
-  3 attempts, waiting 1 s then 2 s. Only temporary errors are retried (timeouts, rate limits,
-  invalid JSON); permanent errors (authentication, configuration) are not retried.
+  3 attempts, waiting 1 s then 2 s; the sleep can be injected, so unit tests never wait. Only
+  temporary errors are retried (timeouts, rate limits, invalid JSON); permanent errors
+  (authentication, configuration) are not retried.
+  - **Temporary:** timeouts, connection errors, rate limits and 5xx/overloaded errors from both
+    SDKs (`anthropic` and `openai`); `LLMResponseError` (invalid or unparseable reply);
+    `CreditBureauTimeoutError`; the built-in `TimeoutError`.
+  - **Permanent:** everything else, e.g. `SourceRecordNotFoundError`, `ValueError`,
+    `LLMConfigError`, authentication and bad-request errors. Raised at once, with no wait.
+  - Worst case for an invalid reply: 3 attempts × (primary + fallback) = 6 model calls.
 - **Escalate:** after the final attempt (or a permanent error) the error propagates out of the
   agent; the orchestrator catches it, sets `status = NEEDS_HUMAN_REVIEW` and `escalation_reason`,
   and traces the step as `escalated`.
