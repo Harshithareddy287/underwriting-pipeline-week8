@@ -159,6 +159,12 @@ def test_trace_record_tokens_used_is_tokens_in_plus_tokens_out():
     assert record.tokens_used == 120
 
 
+def test_trace_record_duration_ms_rounded_to_one_decimal():
+    record = _trace_record(duration_ms=123.456)
+
+    assert record.duration_ms == pytest.approx(123.5)
+
+
 def test_trace_record_cost_usd_defaults_to_none():
     record = _trace_record()
 
