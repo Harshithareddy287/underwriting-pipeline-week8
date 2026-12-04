@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, computed_field, field_validator
 
 from underwriting_pipeline.credit_bureau import CreditBureau, CreditReport
 from underwriting_pipeline.llm_client import LLM, LLMResponse, Usage
@@ -40,6 +40,12 @@ class TraceRecord(BaseModel):
     attempt: int = Field(default=1, ge=1)
     status: TraceStatus
     error: str | None = None
+
+    @field_validator("duration_ms")
+    @classmethod
+    def _round_duration(cls, value: float) -> float:
+        """Durations are kept to 1 decimal place (0.1 ms)."""
+        return round(value, 1)
 
     @computed_field
     @property
