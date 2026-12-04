@@ -4,6 +4,7 @@ JSON is used when ``CI=true`` or ``LOG_FORMAT=json``; anything else gives consol
 """
 
 import os
+import sys
 
 import structlog
 
@@ -29,6 +30,6 @@ def configure_logging() -> None:
             structlog.processors.TimeStamper(fmt="iso", utc=True),
             renderer,
         ],
-        logger_factory=structlog.PrintLoggerFactory(),
+        logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
         cache_logger_on_first_use=False,
     )

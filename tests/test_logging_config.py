@@ -52,3 +52,14 @@ def test_configure_logging_no_flags_outputs_console_not_json(monkeypatch, capsys
 
     with pytest.raises(json.JSONDecodeError):
         json.loads(line)
+
+
+def test_configure_logging_writes_log_lines_to_stderr_not_stdout(monkeypatch, capsys):
+    monkeypatch.setenv("LOG_FORMAT", "json")
+    configure_logging()
+    capsys.readouterr()
+
+    structlog.get_logger().info("case_completed", case_id="APP-001")
+
+    captured = capsys.readouterr()
+    assert (captured.out, "case_completed" in captured.err) == ("", True)
