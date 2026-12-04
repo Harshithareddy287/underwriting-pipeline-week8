@@ -105,6 +105,15 @@ def _caught(operation, sleep=None, on_attempt=None) -> Exception:
     raise AssertionError("with_retry did not raise")
 
 
+def _raised_type(call) -> type[BaseException] | None:
+    """The type of error ``call()`` raises, or None if it returns."""
+    try:
+        call()
+    except Exception as error:
+        return type(error)
+    return None
+
+
 def _always_timing_out() -> _ScriptedOperation:
     return _ScriptedOperation(
         TimeoutError("attempt 1"), TimeoutError("attempt 2"), TimeoutError("attempt 3")
@@ -263,6 +272,17 @@ def test_with_retry_permanent_error_reports_the_attempt():
     _caught(_ScriptedOperation(original), on_attempt=recorder)
 
     assert recorder.calls == [(1, original)]
+
+
+# ---------- with_retry: invalid settings ----------
+
+
+def test_with_retry_max_attempts_below_one_raises_value_error_without_calling_operation():
+    operation = _ScriptedOperation(RESULT)
+
+    raised = _raised_type(lambda: with_retry(operation, max_attempts=0, sleep=_FakeSleep()))
+
+    assert (raised, operation.attempts) == (ValueError, [])
 
 
 # ---------- is_temporary_error ----------
