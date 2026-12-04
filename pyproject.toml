@@ -11,6 +11,7 @@ requires-python = ">=3.14"
 dependencies = [
     "pydantic>=2.5",
     "anthropic>=0.40",
+    "openai>=1.0",
     "structlog>=24.1",
 ]
 

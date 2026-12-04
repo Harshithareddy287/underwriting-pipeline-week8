@@ -77,11 +77,21 @@ after recommendation runs.
   retries silently: our own retries (§7) are visible in traces.
 - **Routing:** Sonnet 5 for the simpler steps (intake, enrichment); Opus 5.5 fast for the
   judgment steps (risk scoring, recommendation).
-- **Model fallback:** `FallbackLLM(primary, fallback)` wraps the `LLM` protocol; the fallback model
-  is `UNDERWRITING_MODEL_FALLBACK` (claude-sonnet-4-6, same endpoint and key). It falls back only
-  on temporary errors (timeout, 529 overloaded, `LLMResponseError`), never on authentication
-  errors; if both fail, the fallback's error is raised, chained from the primary's. The
-  orchestrator builds it; retry and escalation stay in §7 (branch 10).
+- **Model fallback:** `FallbackLLM(primary, fallback)` wraps the `LLM` protocol. It falls back
+  only on temporary errors from the primary (timeout, 529 overloaded, `LLMResponseError`; the
+  `TEMPORARY_ERRORS` list is unchanged), never on authentication errors; if both fail, the
+  fallback's error is raised, chained from the primary's. The orchestrator builds it; retry and
+  escalation stay in §7 (branch 10).
+- **Fallback model:** `OpenAIClient` (`openai_client.py`), an adapter over the official `openai`
+  SDK: `OpenAI(base_url=AZURE_OPENAI_BASE_URL, api_key=AZURE_OPENAI_API_KEY)`, created on first
+  use, with `max_retries=0` and the same `UNDERWRITING_LLM_TIMEOUT_SECONDS` timeout. It calls the
+  Responses API on deployment `UNDERWRITING_MODEL_FALLBACK` (`gpt-6-sol`) with reasoning effort
+  `"low"`, and parses the reply like `LLMClient` (`parse_json_response`). A missing base URL or
+  key raises `LLMConfigError`; an invalid reply raises `LLMResponseError`.
+  **Why:** a different model family from the Claude primaries, so a Claude-specific problem
+  (overload, a bad deployment, a model quirk) does not take out the fallback too.
+  **Trade-off:** it is deployed on the same Foundry resource, so a full resource outage affects
+  both primary and fallback.
   `build_default_llm()` fails fast: it raises `LLMConfigError` when `UNDERWRITING_MODEL_FALLBACK`
   is missing, before any case runs.
 - **Adapter pattern:** `LLMClient` wraps the Foundry SDK; agents depend only on the `LLM` protocol,
