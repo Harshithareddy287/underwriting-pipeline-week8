@@ -79,6 +79,7 @@ REFER_WITHOUT_LLM_CASES = [
         ),
         "date_of_birth",
     ),
+    ("applicant_none", _inputs(applicant=None), "applicant"),
     ("enrichment_none", _inputs(enrichment=None), "enrichment"),
     ("risk_none", _inputs(risk=None), "risk assessment"),
     ("needs_human_review", _inputs(status=CaseStatus.NEEDS_HUMAN_REVIEW), "human review"),

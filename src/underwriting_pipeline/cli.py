@@ -1,11 +1,14 @@
 """The `underwriting` command line (DESIGN.md §6).
 
 - ``underwriting run APP-001 APP-002`` or ``underwriting run --all``: runs applications from
-  ``data/applications.json`` through the pipeline and prints a summary table.
-- ``underwriting trace APP-001``: prints a case's trace as a readable table, with ``--detail``
+  ``data/applications.json`` through the pipeline and prints a summary table. With
+  ``--simulate-failures`` the credit bureau always times out for APP-004 and times out once for
+  APP-005 (the failure-handling demo, DESIGN.md §7).
+- ``underwriting trace APP-001``: prints a case's trace as a readable table (one row per step
+  attempt), with ``--detail``
   (full input and output per step) or ``--json`` (the raw lines).
 - ``underwriting analyze APP-001 APP-002`` or ``underwriting analyze --all``: cost and latency
-  across cases (DESIGN.md §9).
+  across cases, with retries per case (DESIGN.md §9).
 
 The logic lives in small functions (selection, rows, summaries) so it can be tested without a
 terminal; ``main`` only parses the arguments and calls them. Paths are relative to the current
@@ -29,6 +32,7 @@ from underwriting_pipeline.analysis import (
     summarize_steps,
 )
 from underwriting_pipeline.case_record import CaseRecord, CaseStore
+from underwriting_pipeline.credit_bureau import MockCreditBureau
 from underwriting_pipeline.logging_config import configure_logging
 from underwriting_pipeline.orchestrator import run_case
 from underwriting_pipeline.tracing import TraceWriter
@@ -41,10 +45,13 @@ EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_USAGE_ERROR = 2
 
+# --simulate-failures: credit bureau timeouts per license number (APP-004 always, APP-005 once).
+SIMULATED_FAIL_TIMES = {"TX-D1000004": 1000, "TX-D1000005": 1}
+
 SUMMARY_HEADERS = ["case", "status", "decision", "total_ms", "tokens"]
-TRACE_HEADERS = ["#", "step", "agent", "model", "status", "ms", "in", "out", "used"]
+TRACE_HEADERS = ["#", "step", "agent", "model", "status", "attempt", "ms", "in", "out", "used"]
 CASE_ANALYSIS_HEADERS = [
-    "case", "status", "decision", "total_ms", "tokens_in", "tokens_out", "cost_usd",
+    "case", "status", "decision", "total_ms", "tokens_in", "tokens_out", "cost_usd", "retries",
 ]  # fmt: skip
 STEP_ANALYSIS_HEADERS = [
     "step", "avg_ms", "avg_in", "avg_out", "avg_cost_usd", "cost_%", "time_%",
@@ -109,11 +116,14 @@ def run_command(
     applications_path: Path,
     cases_directory: Path,
     traces_directory: Path,
+    simulate_failures: bool = False,
 ) -> int:
     """Run the chosen applications, print a summary, and return the exit code.
 
-    An unknown id (or no ids and no --all) runs nothing and returns 2. A case that raises is
-    reported on stderr and the others still run; the exit code is then 1.
+    ``simulate_failures`` gives the runner ``MockCreditBureau(fail_times=SIMULATED_FAIL_TIMES)``;
+    otherwise ``credit_bureau=None`` (the runner's default). An unknown id (or no ids and no
+    --all) runs nothing and returns 2. A case that raises is reported on stderr and the others
+    still run; the exit code is then 1.
     """
     if not case_ids and not all_applications:
         print("Give application ids or --all.", file=sys.stderr)
@@ -131,13 +141,16 @@ def run_command(
     configure_logging()
     store = CaseStore(cases_directory)
     trace_writer = TraceWriter(traces_directory)
+    credit_bureau = MockCreditBureau(fail_times=SIMULATED_FAIL_TIMES) if simulate_failures else None
 
     rows: list[list[str]] = []
     exit_code = EXIT_OK
     for application in selected:
         case_id = application["application_id"]
         try:
-            record = runner(application, store=store, trace_writer=trace_writer)
+            record = runner(
+                application, store=store, trace_writer=trace_writer, credit_bureau=credit_bureau
+            )
         except Exception as error:
             print(f"{case_id} failed: {error}", file=sys.stderr)
             exit_code = EXIT_FAILED
@@ -177,7 +190,7 @@ def trace_header(trace_lines: list[dict[str, Any]], record: CaseRecord | None) -
 
 
 def trace_rows(trace_lines: list[dict[str, Any]]) -> list[list[str]]:
-    """One row per step (model "-" when no LLM was used), then a totals row."""
+    """One row per step attempt (model "-" when no LLM was used), then a totals row."""
     rows = [
         [
             str(index),
@@ -185,6 +198,7 @@ def trace_rows(trace_lines: list[dict[str, Any]]) -> list[list[str]]:
             line["agent"],
             line["model"] or "-",
             line["status"],
+            str(line["attempt"]),
             f"{line['duration_ms']:.1f}",
             str(line["tokens_in"]),
             str(line["tokens_out"]),
@@ -195,6 +209,7 @@ def trace_rows(trace_lines: list[dict[str, Any]]) -> list[list[str]]:
     totals = [
         "",
         "total",
+        "",
         "",
         "",
         "",
@@ -290,6 +305,7 @@ def analysis_report(traces: list[list[dict[str, Any]]]) -> str:
             str(case.tokens_in),
             str(case.tokens_out),
             _usd(case.cost_usd),
+            str(case.retries),
         ]
         for case in cases
     ]
@@ -394,6 +410,12 @@ def build_parser() -> argparse.ArgumentParser:
         "case_ids", nargs="*", metavar="APPLICATION_ID", help="application ids, e.g. APP-001"
     )
     run_parser.add_argument("--all", action="store_true", help="run every application in the file")
+    run_parser.add_argument(
+        "--simulate-failures",
+        action="store_true",
+        help="demo failure handling: the credit bureau always times out for APP-004 "
+        "(escalated, REFER) and times out once for APP-005 (retried, recovers)",
+    )
 
     trace_parser = subcommands.add_parser(
         "trace",
@@ -443,6 +465,7 @@ def main(
             applications_path=applications_path,
             cases_directory=cases_directory,
             traces_directory=traces_directory,
+            simulate_failures=arguments.simulate_failures,
         )
     if arguments.command == "analyze":
         return analyze_command(

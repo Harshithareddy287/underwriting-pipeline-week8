@@ -2,7 +2,7 @@
 
 ``with_retry`` gives an operation up to 3 attempts, waiting 1 s then 2 s between them. The sleep
 is injectable, so unit tests never wait. ``on_attempt`` is called for every failed attempt, so
-callers (the tracing wrappers) can write one trace line per attempt.
+the caller (the orchestrator) can write one trace line per attempt.
 
 Temporary: timeouts, connection errors, rate limits and 5xx/overloaded errors from both SDKs,
 ``LLMResponseError`` (invalid reply), ``CreditBureauTimeoutError`` and the built-in
