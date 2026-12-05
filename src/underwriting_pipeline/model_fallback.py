@@ -2,8 +2,9 @@
 
 ``FallbackLLM`` wraps two LLMs behind the ``LLM`` protocol (adapter/decorator pattern). It falls
 back only on temporary errors (timeout, 529 overloaded, invalid reply), never on authentication
-or configuration errors. The fallback deployment comes from UNDERWRITING_MODEL_FALLBACK (same
-Foundry endpoint and key). The orchestrator builds it; retry and escalation live in
+or configuration errors. The fallback is ``OpenAIClient`` (openai_client.py): the deployment
+from UNDERWRITING_MODEL_FALLBACK (gpt-6-sol) via the ``openai`` SDK, with AZURE_OPENAI_BASE_URL
+and AZURE_OPENAI_API_KEY. The orchestrator builds it; retry and escalation live in
 failure_handling (branch 10).
 """
 
