@@ -1,8 +1,10 @@
 """Cost and latency analysis over trace lines (DESIGN.md §9). Pure functions, no I/O.
 
-A trace line is one parsed line of ``traces/<case_id>.jsonl``. Latency per case is the sum of
-its steps' ``duration_ms`` (the steps run one after another); cost per case is the sum of
-``cost_usd``.
+A trace line is one parsed line of ``traces/<case_id>.jsonl`` (one line per step attempt).
+Latency per case is the sum of its lines' ``duration_ms`` (the steps run one after another);
+cost per case is the sum of ``cost_usd``. A case is NEEDS_HUMAN_REVIEW if any line is
+``skipped`` or ``escalated``, otherwise COMPLETED (an ``error`` line followed by a successful
+retry is a recovery). Retries are the ``error`` and ``escalated`` lines.
 """
 
 from collections.abc import Sequence
@@ -17,7 +19,8 @@ TraceLine = dict[str, Any]
 
 @dataclass(frozen=True)
 class CaseSummary:
-    """Totals for one case. ``cost_usd`` is None when any step's cost is unknown."""
+    """Totals for one case. ``cost_usd`` is None when any step's cost is unknown; ``retries``
+    counts the failed attempts (error and escalated lines)."""
 
     case_id: str
     status: str
@@ -26,6 +29,7 @@ class CaseSummary:
     tokens_in: int
     tokens_out: int
     cost_usd: float | None
+    retries: int
 
 
 @dataclass(frozen=True)
@@ -54,11 +58,12 @@ class OverallSummary:
     max_cost_usd: float | None
 
 
+FAILED_ATTEMPT_STATUSES = {"error", "escalated"}
+
+
 def _case_status(trace_lines: Sequence[TraceLine]) -> str:
-    """ERROR if a step failed, NEEDS_HUMAN_REVIEW if steps were skipped, else COMPLETED."""
+    """NEEDS_HUMAN_REVIEW if any line is skipped or escalated, otherwise COMPLETED."""
     statuses = {line["status"] for line in trace_lines}
-    if "error" in statuses:
-        return "ERROR"
     if statuses & {"skipped", "escalated"}:
         return "NEEDS_HUMAN_REVIEW"
     return "COMPLETED"
@@ -83,6 +88,7 @@ def summarize_case(trace_lines: Sequence[TraceLine]) -> CaseSummary:
         tokens_in=sum(line["tokens_in"] for line in trace_lines),
         tokens_out=sum(line["tokens_out"] for line in trace_lines),
         cost_usd=None if None in costs else sum(costs),
+        retries=sum(line["status"] in FAILED_ATTEMPT_STATUSES for line in trace_lines),
     )
 
 

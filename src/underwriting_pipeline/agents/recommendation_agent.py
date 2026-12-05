@@ -1,9 +1,9 @@
 """Recommendation agent: the final APPROVE / DENY / REFER decision with a rationale.
 
 Guardrails in code (DESIGN.md §5):
-- REFER without calling the LLM when the case is escalated (NEEDS_HUMAN_REVIEW), fields are
-  missing, enrichment or risk is missing, or the risk confidence is below 0.5. The rationale
-  names the reason.
+- REFER without calling the LLM when the case is escalated (NEEDS_HUMAN_REVIEW), there is no
+  applicant (intake gave up), fields are missing, enrichment or risk is missing, or the risk
+  confidence is below 0.5. The rationale names the reason.
 - Otherwise the LLM proposes the decision and rationale, and code checks it against the score
   bands (< 0.35 APPROVE, 0.35-0.70 REFER, > 0.70 DENY). On conflict the result is REFER, with
   the conflict noted.
@@ -63,7 +63,7 @@ def band_decision(risk_score: float) -> DecisionValue:
 
 
 def _refer_reason(
-    applicant: Applicant,
+    applicant: Applicant | None,
     enrichment: Enrichment | None,
     risk: RiskAssessment | None,
     status: CaseStatus,
@@ -71,6 +71,8 @@ def _refer_reason(
     """Why the case must be referred without the LLM, or None if the LLM may decide."""
     if status == CaseStatus.NEEDS_HUMAN_REVIEW:
         return "The case was escalated for human review."
+    if applicant is None:
+        return "No applicant (intake) is available for this case."
     if applicant.missing_fields:
         return f"The application has missing fields: {', '.join(applicant.missing_fields)}."
     if enrichment is None:
@@ -86,7 +88,7 @@ def _refer_reason(
 
 
 def recommendation_agent(
-    applicant: Applicant,
+    applicant: Applicant | None,
     enrichment: Enrichment | None,
     risk: RiskAssessment | None,
     status: CaseStatus,

@@ -51,6 +51,11 @@ class MockCreditBureau:
         self._fail_times = dict(fail_times or {})
         self._calls: Counter[str] = Counter()
 
+    @property
+    def fail_times(self) -> dict[str, int]:
+        """How many calls per license time out before calls succeed (a copy; read-only)."""
+        return dict(self._fail_times)
+
     def get_credit_report(self, license_number: str) -> CreditReport:
         self._calls[license_number] += 1
         if self._calls[license_number] <= self._fail_times.get(license_number, 0):
