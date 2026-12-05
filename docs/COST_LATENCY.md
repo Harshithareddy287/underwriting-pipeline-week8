@@ -53,6 +53,8 @@ Per step (averages over the steps that ran):
   enrichment and the credit check in parallel (both only need the applicant); cache the fixed system
   prompts; and cap rationale length.
 - Opus fast mode is chosen for speed: it costs twice the standard Opus rate for up to 2.5× faster output.
+- Retries add wait time that total_ms does not include (trace durations cover the steps only). In the failure demo,
+  APP-004 shows 2.4 s of step time but took about 5.4 s in real time, because of the 1 s and 2 s waits.
 
 **Batch** (overnight renewals, bulk re-scoring, back-office queues):
 
@@ -72,3 +74,4 @@ models and batch pricing. Escalated cases go to a human either way, and they are
 - 8 mock applications and a single run, so these are indicative numbers, not production statistics.
 - Mock data sources and credit bureau (about 0 ms); real APIs add latency.
 - List prices; Azure invoices may differ slightly. The batch figures are estimates from measured tokens.
+- total_ms excludes retry waits.
